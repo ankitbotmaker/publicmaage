@@ -11,8 +11,8 @@ logger = logging.getLogger(__name__)
 class UserBanManager:
     def __init__(self, database):
         self.db = database
-        self.broadcast_messages = {}  # Store broadcast message IDs
-        self.message_to_broadcast_id = {}  # Map message IDs to broadcast IDs
+        # broadcast_messages aur message_to_broadcast_id ab MongoDB mein hain (RAM mein nahi)
+        # Bot restart/sleep ke baad bhi data rehega
     
     async def ban_user_from_all_channels(self, update: Update, context: ContextTypes.DEFAULT_TYPE, user_id: str):
         """Ban user from all registered channels"""
@@ -265,7 +265,7 @@ Note: Message formatting will be preserved exactly as you sent it.
             broadcast_id = f"broadcast_{update.message.message_id}"
             
             # Store the original message ID for later deletion
-            self.message_to_broadcast_id[message_to_broadcast.message_id] = broadcast_id
+            self.db.save_msg_to_broadcast_map(message_to_broadcast.message_id, broadcast_id)
             
             # Broadcast to each channel
             for channel in channels:
@@ -399,8 +399,8 @@ Note: Message formatting will be preserved exactly as you sent it.
                         'reason': f'Unexpected error: {str(e)[:50]}'
                     }
 
-            # Store broadcast results for potential deletion
-            self.broadcast_messages[broadcast_id] = broadcast_results
+            # Store broadcast results to MongoDB (persistent - survives restarts!)
+            self.db.save_broadcast(broadcast_id, broadcast_results)
 
             # Prepare final result message
             result_message = f"""
@@ -468,8 +468,8 @@ To delete this broadcast from all channels, use:
             # Check if message is a reply to the original broadcast message
             elif update.message.reply_to_message:
                 replied_message_id = update.message.reply_to_message.message_id
-                if replied_message_id in self.message_to_broadcast_id:
-                    broadcast_id = self.message_to_broadcast_id[replied_message_id]
+                # MongoDB se lookup karo (ab RAM ke bajaye persistent storage)
+                broadcast_id = self.db.get_broadcast_id_by_msg(replied_message_id)
             
             if not broadcast_id:
                 await update.message.reply_text("""
@@ -492,11 +492,11 @@ To get broadcast ID, check the broadcast completion message.
 """)
                 return
             
-            if broadcast_id not in self.broadcast_messages:
-                await update.message.reply_text("❌ Broadcast ID not found or already deleted.")
+            # MongoDB se broadcast data fetch karo
+            broadcast_results = self.db.get_broadcast(broadcast_id)
+            if broadcast_results is None:
+                await update.message.reply_text("\u274c Broadcast ID not found or already deleted.")
                 return
-
-            broadcast_results = self.broadcast_messages[broadcast_id]
             status_message = await update.message.reply_text("🔄 Starting deletion...")
 
             successful_deletes = 0
@@ -526,14 +526,9 @@ To get broadcast ID, check the broadcast completion message.
                     # Small delay to avoid rate limits
                     await asyncio.sleep(0.3)
 
-            # Remove from storage
-            del self.broadcast_messages[broadcast_id]
-            
-            # Also remove from message to broadcast ID mapping
-            for msg_id, bid in list(self.message_to_broadcast_id.items()):
-                if bid == broadcast_id:
-                    del self.message_to_broadcast_id[msg_id]
-                    break
+            # MongoDB se delete karo
+            self.db.delete_broadcast(broadcast_id)
+            self.db.delete_msg_broadcast_map(broadcast_id)
 
             result_message = f"""
 🗑️ Deletion Completed

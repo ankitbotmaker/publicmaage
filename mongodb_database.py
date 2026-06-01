@@ -22,10 +22,13 @@ class MongoDBDatabase:
             self.channels = self.db['channels']
             self.member_counts = self.db['member_counts']
             self.broadcasts = self.db['broadcasts']
+            self.broadcast_msg_map = self.db['broadcast_msg_map']
             
             # Create indexes
             self.channels.create_index('channel_id', unique=True)
             self.member_counts.create_index([('channel_id', 1), ('record_date', -1)])
+            self.broadcasts.create_index('broadcast_id', unique=True)
+            self.broadcast_msg_map.create_index('message_id', unique=True)
             
             logger.info("✅ MongoDB initialized successfully")
         except Exception as e:
@@ -277,6 +280,74 @@ class MongoDBDatabase:
         except Exception as e:
             logger.error(f"Cleanup error: {e}")
             return 0
+    
+    # ==================== BROADCAST FUNCTIONS ====================
+    
+    def save_broadcast(self, broadcast_id, broadcast_results):
+        """Save broadcast data to MongoDB (persistent storage)"""
+        try:
+            self.broadcasts.update_one(
+                {'broadcast_id': broadcast_id},
+                {
+                    '$set': {
+                        'broadcast_id': broadcast_id,
+                        'results': broadcast_results,
+                        'created_at': datetime.now()
+                    }
+                },
+                upsert=True
+            )
+            logger.info(f"✅ Broadcast saved to MongoDB: {broadcast_id}")
+        except Exception as e:
+            logger.error(f"❌ Save broadcast error: {e}")
+    
+    def get_broadcast(self, broadcast_id):
+        """Get broadcast data from MongoDB"""
+        try:
+            doc = self.broadcasts.find_one({'broadcast_id': broadcast_id})
+            if doc:
+                return doc.get('results', {})
+            return None
+        except Exception as e:
+            logger.error(f"❌ Get broadcast error: {e}")
+            return None
+    
+    def delete_broadcast(self, broadcast_id):
+        """Delete broadcast data from MongoDB after deletion"""
+        try:
+            self.broadcasts.delete_one({'broadcast_id': broadcast_id})
+            logger.info(f"✅ Broadcast deleted from MongoDB: {broadcast_id}")
+        except Exception as e:
+            logger.error(f"❌ Delete broadcast error: {e}")
+    
+    def save_msg_to_broadcast_map(self, message_id, broadcast_id):
+        """Map original message ID to broadcast ID"""
+        try:
+            self.broadcast_msg_map.update_one(
+                {'message_id': message_id},
+                {'$set': {'message_id': message_id, 'broadcast_id': broadcast_id}},
+                upsert=True
+            )
+        except Exception as e:
+            logger.error(f"❌ Save msg map error: {e}")
+    
+    def get_broadcast_id_by_msg(self, message_id):
+        """Get broadcast ID using original message ID"""
+        try:
+            doc = self.broadcast_msg_map.find_one({'message_id': message_id})
+            if doc:
+                return doc.get('broadcast_id')
+            return None
+        except Exception as e:
+            logger.error(f"❌ Get broadcast ID by msg error: {e}")
+            return None
+    
+    def delete_msg_broadcast_map(self, broadcast_id):
+        """Remove message-to-broadcast mapping after deletion"""
+        try:
+            self.broadcast_msg_map.delete_many({'broadcast_id': broadcast_id})
+        except Exception as e:
+            logger.error(f"❌ Delete msg map error: {e}")
     
     def close(self):
         """Close MongoDB connection"""
