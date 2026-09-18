@@ -1,18 +1,19 @@
 # ban.py - User banning and unbanning functionality across all registered channels
 import logging
-from telegram import Update
+# pyrefly: ignore [missing-import]
+from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.ext import ContextTypes, CommandHandler
 from telegram.error import BadRequest, Forbidden
 import html
 import asyncio
+import time
 
 logger = logging.getLogger(__name__)
 
 class UserBanManager:
     def __init__(self, database):
         self.db = database
-        # broadcast_messages aur message_to_broadcast_id ab MongoDB mein hain (RAM mein nahi)
-        # Bot restart/sleep ke baad bhi data rehega
+        # NOTE: No longer storing in memory — using MongoDB for persistence across restarts
     
     async def ban_user_from_all_channels(self, update: Update, context: ContextTypes.DEFAULT_TYPE, user_id: str):
         """Ban user from all registered channels"""
@@ -23,6 +24,9 @@ class UserBanManager:
                 return
             
             user_id_int = int(user_id)
+            
+            # Add to global banned list
+            self.db.add_banned_user(user_id_int)
             
             # Get all registered channels
             channels = self.db.get_registered_channels()
@@ -71,6 +75,8 @@ class UserBanManager:
                     results.append(f"❌ {channel_name} - Unexpected error")
                     failed_bans += 1
                     logger.error(f"Unexpected error banning from {channel_id}: {e}")
+                
+                await asyncio.sleep(0.05)
             
             # Prepare result message
             total_channels = len(channels)
@@ -128,6 +134,9 @@ class UserBanManager:
             
             user_id_int = int(user_id)
             
+            # Remove from global banned list
+            self.db.remove_banned_user(user_id_int)
+            
             # Get all registered channels
             channels = self.db.get_registered_channels()
             
@@ -178,6 +187,8 @@ class UserBanManager:
                     results.append(f"❌ {channel_name} - Unexpected error")
                     failed_unbans += 1
                     logger.error(f"Unexpected error unbanning from {channel_id}: {e}")
+                
+                await asyncio.sleep(0.05)
             
             # Prepare result message
             total_channels = len(channels)
@@ -235,14 +246,24 @@ class UserBanManager:
 
 Reply to a message with /broadcast command to send it to all registered channels.
 
+Options:
+• /broadcast - Normal broadcast to all channels
+• /broadcast -pin - Broadcast and pin the message (auto-cleans pin alert)
+• /broadcast -pin -silent - Broadcast and pin silently without sound
+
 Example:
 1. Send your message in any chat
-2. Reply to that message with /broadcast
+2. Reply to that message with /broadcast or /broadcast -pin
 3. Message will be sent to all channels
 
-Note: Message formatting will be preserved exactly as you sent it.
+Note: Supports all media types, buttons, animations, stickers, and text formatting.
 """)
                 return
+
+            # Parse pin flags
+            args = [arg.lower() for arg in (context.args or [])]
+            should_pin = any(arg in ['-pin', 'pin', '--pin'] for arg in args)
+            silent_pin = any(arg in ['-silent', 'silent', '--silent'] for arg in args)
 
             # Get the message to broadcast
             message_to_broadcast = update.message.reply_to_message
@@ -254,8 +275,9 @@ Note: Message formatting will be preserved exactly as you sent it.
                 await update.message.reply_text("❌ No channels registered yet.")
                 return
 
+            pin_status_str = " (📌 with Pin)" if should_pin else ""
             # Send initial status
-            status_message = await update.message.reply_text("🔄 Starting broadcast...")
+            status_message = await update.message.reply_text(f"🔄 Starting broadcast{pin_status_str}...")
             
             successful_broadcasts = 0
             failed_broadcasts = 0
@@ -264,99 +286,160 @@ Note: Message formatting will be preserved exactly as you sent it.
             # Generate broadcast ID before starting
             broadcast_id = f"broadcast_{update.message.message_id}"
             
-            # Store the original message ID for later deletion
-            self.db.save_msg_to_broadcast_map(message_to_broadcast.message_id, broadcast_id)
+            # Store original message ID mapping (temporary, used after loop)
+            original_message_id = message_to_broadcast.message_id
             
             # Broadcast to each channel
             for channel in channels:
                 channel_id, channel_name, channel_username, _, _, _, _ = channel  # Updated for 7-tuple
                 
                 try:
-                    # Send message with same formatting and media
-                    if message_to_broadcast.text:
-                        sent_message = await context.bot.send_message(
+                    sent_message = None
+                    # Use copy_message first (preserves formatting, media, stickers, gifs & inline buttons)
+                    try:
+                        sent_message = await context.bot.copy_message(
                             chat_id=channel_id,
-                            text=message_to_broadcast.text,
-                            entities=message_to_broadcast.entities,
-                            parse_mode=None  # Preserve original formatting
+                            from_chat_id=message_to_broadcast.chat_id,
+                            message_id=message_to_broadcast.message_id,
+                            reply_markup=message_to_broadcast.reply_markup
                         )
-                    elif message_to_broadcast.caption:
-                        # Handle media messages with caption
-                        if message_to_broadcast.photo:
-                            sent_message = await context.bot.send_photo(
-                                chat_id=channel_id,
-                                photo=message_to_broadcast.photo[-1].file_id,
-                                caption=message_to_broadcast.caption,
-                                caption_entities=message_to_broadcast.caption_entities,
-                                parse_mode=None
-                            )
-                        elif message_to_broadcast.video:
-                            sent_message = await context.bot.send_video(
-                                chat_id=channel_id,
-                                video=message_to_broadcast.video.file_id,
-                                caption=message_to_broadcast.caption,
-                                caption_entities=message_to_broadcast.caption_entities,
-                                parse_mode=None
-                            )
-                        elif message_to_broadcast.document:
-                            sent_message = await context.bot.send_document(
-                                chat_id=channel_id,
-                                document=message_to_broadcast.document.file_id,
-                                caption=message_to_broadcast.caption,
-                                caption_entities=message_to_broadcast.caption_entities,
-                                parse_mode=None
-                            )
-                        elif message_to_broadcast.voice:
-                            sent_message = await context.bot.send_voice(
-                                chat_id=channel_id,
-                                voice=message_to_broadcast.voice.file_id,
-                                caption=message_to_broadcast.caption,
-                                caption_entities=message_to_broadcast.caption_entities,
-                                parse_mode=None
-                            )
-                        else:
-                            # Fallback to text
+                    except Exception as copy_exc:
+                        logger.warning(f"copy_message failed for channel {channel_id}, using manual fallback: {copy_exc}")
+                        # Fallback to manual send if copy_message encounters an issue
+                        if message_to_broadcast.text:
                             sent_message = await context.bot.send_message(
                                 chat_id=channel_id,
-                                text=message_to_broadcast.caption,
-                                entities=message_to_broadcast.caption_entities,
+                                text=message_to_broadcast.text,
+                                entities=message_to_broadcast.entities,
+                                reply_markup=message_to_broadcast.reply_markup,
                                 parse_mode=None
                             )
-                    else:
-                        # Handle media without caption
-                        if message_to_broadcast.photo:
-                            sent_message = await context.bot.send_photo(
-                                chat_id=channel_id,
-                                photo=message_to_broadcast.photo[-1].file_id
-                            )
-                        elif message_to_broadcast.video:
-                            sent_message = await context.bot.send_video(
-                                chat_id=channel_id,
-                                video=message_to_broadcast.video.file_id
-                            )
-                        elif message_to_broadcast.document:
-                            sent_message = await context.bot.send_document(
-                                chat_id=channel_id,
-                                document=message_to_broadcast.document.file_id
-                            )
-                        elif message_to_broadcast.voice:
-                            sent_message = await context.bot.send_voice(
-                                chat_id=channel_id,
-                                voice=message_to_broadcast.voice.file_id
-                            )
-                        elif message_to_broadcast.audio:
-                            sent_message = await context.bot.send_audio(
-                                chat_id=channel_id,
-                                audio=message_to_broadcast.audio.file_id
-                            )
+                        elif message_to_broadcast.caption:
+                            if message_to_broadcast.photo:
+                                sent_message = await context.bot.send_photo(
+                                    chat_id=channel_id,
+                                    photo=message_to_broadcast.photo[-1].file_id,
+                                    caption=message_to_broadcast.caption,
+                                    caption_entities=message_to_broadcast.caption_entities,
+                                    reply_markup=message_to_broadcast.reply_markup,
+                                    parse_mode=None
+                                )
+                            elif message_to_broadcast.video:
+                                sent_message = await context.bot.send_video(
+                                    chat_id=channel_id,
+                                    video=message_to_broadcast.video.file_id,
+                                    caption=message_to_broadcast.caption,
+                                    caption_entities=message_to_broadcast.caption_entities,
+                                    reply_markup=message_to_broadcast.reply_markup,
+                                    parse_mode=None
+                                )
+                            elif message_to_broadcast.document:
+                                sent_message = await context.bot.send_document(
+                                    chat_id=channel_id,
+                                    document=message_to_broadcast.document.file_id,
+                                    caption=message_to_broadcast.caption,
+                                    caption_entities=message_to_broadcast.caption_entities,
+                                    reply_markup=message_to_broadcast.reply_markup,
+                                    parse_mode=None
+                                )
+                            elif message_to_broadcast.voice:
+                                sent_message = await context.bot.send_voice(
+                                    chat_id=channel_id,
+                                    voice=message_to_broadcast.voice.file_id,
+                                    caption=message_to_broadcast.caption,
+                                    caption_entities=message_to_broadcast.caption_entities,
+                                    reply_markup=message_to_broadcast.reply_markup,
+                                    parse_mode=None
+                                )
+                            elif message_to_broadcast.audio:
+                                sent_message = await context.bot.send_audio(
+                                    chat_id=channel_id,
+                                    audio=message_to_broadcast.audio.file_id,
+                                    caption=message_to_broadcast.caption,
+                                    caption_entities=message_to_broadcast.caption_entities,
+                                    reply_markup=message_to_broadcast.reply_markup,
+                                    parse_mode=None
+                                )
+                            elif message_to_broadcast.animation:
+                                sent_message = await context.bot.send_animation(
+                                    chat_id=channel_id,
+                                    animation=message_to_broadcast.animation.file_id,
+                                    caption=message_to_broadcast.caption,
+                                    caption_entities=message_to_broadcast.caption_entities,
+                                    reply_markup=message_to_broadcast.reply_markup,
+                                    parse_mode=None
+                                )
+                            else:
+                                sent_message = await context.bot.send_message(
+                                    chat_id=channel_id,
+                                    text=message_to_broadcast.caption,
+                                    entities=message_to_broadcast.caption_entities,
+                                    reply_markup=message_to_broadcast.reply_markup,
+                                    parse_mode=None
+                                )
                         else:
-                            failed_broadcasts += 1
-                            broadcast_results[channel_id] = {
-                                'name': channel_name,
-                                'status': 'failed',
-                                'reason': 'Unsupported message type'
-                            }
-                            continue
+                            if message_to_broadcast.photo:
+                                sent_message = await context.bot.send_photo(
+                                    chat_id=channel_id,
+                                    photo=message_to_broadcast.photo[-1].file_id,
+                                    reply_markup=message_to_broadcast.reply_markup
+                                )
+                            elif message_to_broadcast.video:
+                                sent_message = await context.bot.send_video(
+                                    chat_id=channel_id,
+                                    video=message_to_broadcast.video.file_id,
+                                    reply_markup=message_to_broadcast.reply_markup
+                                )
+                            elif message_to_broadcast.document:
+                                sent_message = await context.bot.send_document(
+                                    chat_id=channel_id,
+                                    document=message_to_broadcast.document.file_id,
+                                    reply_markup=message_to_broadcast.reply_markup
+                                )
+                            elif message_to_broadcast.voice:
+                                sent_message = await context.bot.send_voice(
+                                    chat_id=channel_id,
+                                    voice=message_to_broadcast.voice.file_id,
+                                    reply_markup=message_to_broadcast.reply_markup
+                                )
+                            elif message_to_broadcast.audio:
+                                sent_message = await context.bot.send_audio(
+                                    chat_id=channel_id,
+                                    audio=message_to_broadcast.audio.file_id,
+                                    reply_markup=message_to_broadcast.reply_markup
+                                )
+                            elif message_to_broadcast.animation:
+                                sent_message = await context.bot.send_animation(
+                                    chat_id=channel_id,
+                                    animation=message_to_broadcast.animation.file_id,
+                                    reply_markup=message_to_broadcast.reply_markup
+                                )
+                            elif message_to_broadcast.sticker:
+                                sent_message = await context.bot.send_sticker(
+                                    chat_id=channel_id,
+                                    sticker=message_to_broadcast.sticker.file_id
+                                )
+                            else:
+                                raise copy_exc
+
+                    # Pin message if -pin flag was passed
+                    if should_pin and sent_message:
+                        try:
+                            await context.bot.pin_chat_message(
+                                chat_id=channel_id,
+                                message_id=sent_message.message_id,
+                                disable_notification=silent_pin
+                            )
+                            # Automatically delete the "message is pinned" service alert
+                            try:
+                                await context.bot.delete_message(
+                                    chat_id=channel_id,
+                                    message_id=sent_message.message_id + 1
+                                )
+                            except Exception:
+                                pass
+                        except Exception as pin_err:
+                            logger.warning(f"Could not pin message in {channel_id}: {pin_err}")
                     
                     successful_broadcasts += 1
                     broadcast_results[channel_id] = {
@@ -368,7 +451,7 @@ Note: Message formatting will be preserved exactly as you sent it.
                     # Update status periodically
                     if (successful_broadcasts + failed_broadcasts) % 5 == 0:
                         await status_message.edit_text(
-                            f"🔄 Broadcasting...\n"
+                            f"🔄 Broadcasting{pin_status_str}...\n"
                             f"✅ Successful: {successful_broadcasts}\n"
                             f"❌ Failed: {failed_broadcasts}\n"
                             f"📊 Progress: {successful_broadcasts + failed_broadcasts}/{len(channels)}"
@@ -399,9 +482,10 @@ Note: Message formatting will be preserved exactly as you sent it.
                         'reason': f'Unexpected error: {str(e)[:50]}'
                     }
 
-            # Store broadcast results to MongoDB (persistent - survives restarts!)
-            self.db.save_broadcast(broadcast_id, broadcast_results)
+            # ✅ Save broadcast results to MongoDB (persists across bot restarts)
+            self.db.save_broadcast(broadcast_id, broadcast_results, original_message_id)
 
+            pin_info = "\n📌 Pinned: Yes (Service notification auto-deleted)" if should_pin else ""
             # Prepare final result message
             result_message = f"""
 📢 Broadcast Completed
@@ -409,7 +493,7 @@ Note: Message formatting will be preserved exactly as you sent it.
 📊 Results:
 • Total Channels: {len(channels)}
 • ✅ Successful: {successful_broadcasts}
-• ❌ Failed: {failed_broadcasts}
+• ❌ Failed: {failed_broadcasts}{pin_info}
 
 💾 Broadcast ID: `{broadcast_id}`
 
@@ -468,8 +552,8 @@ To delete this broadcast from all channels, use:
             # Check if message is a reply to the original broadcast message
             elif update.message.reply_to_message:
                 replied_message_id = update.message.reply_to_message.message_id
-                # MongoDB se lookup karo (ab RAM ke bajaye persistent storage)
-                broadcast_id = self.db.get_broadcast_id_by_msg(replied_message_id)
+                # ✅ Look up from MongoDB instead of memory
+                broadcast_id = self.db.get_broadcast_id_by_message(replied_message_id)
             
             if not broadcast_id:
                 await update.message.reply_text("""
@@ -492,49 +576,57 @@ To get broadcast ID, check the broadcast completion message.
 """)
                 return
             
-            # MongoDB se broadcast data fetch karo
+            # ✅ Fetch from MongoDB
             broadcast_results = self.db.get_broadcast(broadcast_id)
             if broadcast_results is None:
-                await update.message.reply_text("\u274c Broadcast ID not found or already deleted.")
+                await update.message.reply_text("❌ Broadcast ID not found or already deleted.")
                 return
             status_message = await update.message.reply_text("🔄 Starting deletion...")
 
             successful_deletes = 0
             failed_deletes = 0
+            total_target_messages = 0
+
+            # Calculate total target messages across all channels
+            for channel_id, channel_data in broadcast_results.items():
+                if channel_data.get('status') == 'success':
+                    msg_ids = channel_data.get('message_ids') or ([channel_data.get('message_id')] if channel_data.get('message_id') else [])
+                    total_target_messages += len(msg_ids)
 
             for channel_id, channel_data in broadcast_results.items():
-                if channel_data['status'] == 'success':
-                    try:
-                        await context.bot.delete_message(
-                            chat_id=channel_id,
-                            message_id=channel_data['message_id']
-                        )
-                        successful_deletes += 1
-                    except Exception as e:
-                        failed_deletes += 1
-                        logger.error(f"Delete error in {channel_id}: {e}")
+                if channel_data.get('status') == 'success':
+                    msg_ids = channel_data.get('message_ids') or ([channel_data.get('message_id')] if channel_data.get('message_id') else [])
+                    for mid in msg_ids:
+                        try:
+                            await context.bot.delete_message(
+                                chat_id=channel_id,
+                                message_id=mid
+                            )
+                            successful_deletes += 1
+                        except Exception as e:
+                            failed_deletes += 1
+                            logger.error(f"Delete error in {channel_id} (msg {mid}): {e}")
 
-                    # Update status periodically
-                    if (successful_deletes + failed_deletes) % 5 == 0:
-                        await status_message.edit_text(
-                            f"🔄 Deleting...\n"
-                            f"✅ Successful: {successful_deletes}\n"
-                            f"❌ Failed: {failed_deletes}\n"
-                            f"📊 Progress: {successful_deletes + failed_deletes}/{len(broadcast_results)}"
-                        )
+                        # Update status periodically
+                        if (successful_deletes + failed_deletes) % 5 == 0:
+                            await status_message.edit_text(
+                                f"🔄 Deleting...\n"
+                                f"✅ Successful: {successful_deletes}\n"
+                                f"❌ Failed: {failed_deletes}\n"
+                                f"📊 Progress: {successful_deletes + failed_deletes}/{total_target_messages}"
+                            )
 
-                    # Small delay to avoid rate limits
-                    await asyncio.sleep(0.3)
+                        # Small delay to avoid rate limits
+                        await asyncio.sleep(0.15)
 
-            # MongoDB se delete karo
+            # ✅ Delete from MongoDB
             self.db.delete_broadcast(broadcast_id)
-            self.db.delete_msg_broadcast_map(broadcast_id)
 
             result_message = f"""
 🗑️ Deletion Completed
 
 📊 Results:
-• Total Messages: {len(broadcast_results)}
+• Total Messages: {total_target_messages}
 • ✅ Successful Deletes: {successful_deletes}
 • ❌ Failed Deletes: {failed_deletes}
 """
@@ -548,7 +640,7 @@ To get broadcast ID, check the broadcast completion message.
                     await bot_instance.activity_logger.log_activity(
                         context=context,
                         activity_type="BROADCAST_DELETE",
-                        details=f"Broadcast ID: {broadcast_id} - Deleted {successful_deletes}/{len(broadcast_results)} messages",
+                        details=f"Broadcast ID: {broadcast_id} - Deleted {successful_deletes}/{total_target_messages} messages",
                         user_id=update.effective_user.id,
                         username=update.effective_user.username
                     )
@@ -558,6 +650,246 @@ To get broadcast ID, check the broadcast completion message.
         except Exception as e:
             logger.error(f"Delete broadcast error: {e}")
             await update.message.reply_text("❌ Error during deletion operation.")
+
+    async def start_batch(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+        """Start interactive batch broadcast mode"""
+        try:
+            # Parse pin flags
+            args = [arg.lower() for arg in (context.args or [])]
+            should_pin = any(arg in ['-pin', 'pin', '--pin'] for arg in args)
+            silent_pin = any(arg in ['-silent', 'silent', '--silent'] for arg in args)
+
+            channels = self.db.get_registered_channels()
+            if not channels:
+                await update.message.reply_text("❌ No channels registered yet.")
+                return
+
+            context.user_data['batch_broadcast'] = {
+                'active': True,
+                'messages': [],  # list of dicts: {'chat_id': ..., 'message_id': ...}
+                'should_pin': should_pin,
+                'silent_pin': silent_pin,
+                'panel_chat_id': update.effective_chat.id,
+                'panel_message_id': None
+            }
+
+            pin_status = " (📌 Pin Active)" if should_pin else ""
+            keyboard = [
+                [InlineKeyboardButton("🚀 Send to All Channels (0)", callback_data="batch_send")],
+                [InlineKeyboardButton("🗑️ Clear", callback_data="batch_clear"),
+                 InlineKeyboardButton("❌ Cancel", callback_data="batch_cancel")]
+            ]
+
+            panel = await update.message.reply_text(
+                f"📦 **Batch Broadcast Mode Active**{pin_status}\n\n"
+                f"Aapko jo-jo messages broadcast karne hain, unhe yahan **send** ya **forward** karein (Text, Photos, Videos, Stickers, Buttons, etc.).\n\n"
+                f"🎯 **Registered Channels:** {len(channels)}\n"
+                f"📥 **Collected Messages: 0**\n\n"
+                f"Jab saare messages bhej lein, toh neeche **'🚀 Send to All Channels'** dabayein.",
+                reply_markup=InlineKeyboardMarkup(keyboard),
+                parse_mode="Markdown"
+            )
+            context.user_data['batch_broadcast']['panel_message_id'] = panel.message_id
+
+        except Exception as e:
+            logger.error(f"Error starting batch broadcast: {e}")
+            await update.message.reply_text("❌ Error starting batch broadcast mode.")
+
+    async def collect_batch_message(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+        """Collect messages sent by user while batch mode is active"""
+        batch_data = context.user_data.get('batch_broadcast')
+        if not batch_data or not batch_data.get('active'):
+            return False
+
+        if not update.message:
+            return False
+
+        # Ignore commands
+        if update.message.text and update.message.text.startswith('/'):
+            return False
+
+        batch_data['messages'].append({
+            'chat_id': update.effective_chat.id,
+            'message_id': update.message.message_id
+        })
+
+        count = len(batch_data['messages'])
+        keyboard = [
+            [InlineKeyboardButton(f"🚀 Send to All Channels ({count})", callback_data="batch_send")],
+            [InlineKeyboardButton("🗑️ Clear", callback_data="batch_clear"),
+             InlineKeyboardButton("❌ Cancel", callback_data="batch_cancel")]
+        ]
+        pin_status = " (📌 Pin Active)" if batch_data.get('should_pin') else ""
+
+        try:
+            await context.bot.edit_message_text(
+                chat_id=batch_data['panel_chat_id'],
+                message_id=batch_data['panel_message_id'],
+                text=f"📦 **Batch Broadcast Mode Active**{pin_status}\n\n"
+                     f"📥 **Collected Messages: {count}**\n\n"
+                     f"✅ Message #{count} queued!\n"
+                     f"Aur messages send karein ya broadcast karne ke liye neeche click karein.",
+                reply_markup=InlineKeyboardMarkup(keyboard),
+                parse_mode="Markdown"
+            )
+        except Exception as e:
+            logger.debug(f"Could not edit batch panel: {e}")
+
+        return True
+
+    async def handle_batch_callback(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+        """Handle inline button clicks on batch panel"""
+        query = update.callback_query
+        data = query.data
+
+        batch_data = context.user_data.get('batch_broadcast')
+        if data == "batch_cancel":
+            context.user_data.pop('batch_broadcast', None)
+            await query.answer("Batch broadcast cancelled")
+            await query.edit_message_text("❌ **Batch broadcast cancelled.**")
+            return
+
+        if not batch_data:
+            await query.answer("⚠️ Batch session expired. Please start again with /batch", show_alert=True)
+            return
+
+        if data == "batch_clear":
+            batch_data['messages'] = []
+            keyboard = [
+                [InlineKeyboardButton("🚀 Send to All Channels (0)", callback_data="batch_send")],
+                [InlineKeyboardButton("🗑️ Clear", callback_data="batch_clear"),
+                 InlineKeyboardButton("❌ Cancel", callback_data="batch_cancel")]
+            ]
+            pin_status = " (📌 Pin Active)" if batch_data.get('should_pin') else ""
+            await query.answer("Messages cleared")
+            await query.edit_message_text(
+                f"📦 **Batch Broadcast Mode Active**{pin_status}\n\n"
+                f"📥 **Collected Messages: 0**\n\n"
+                f"🗑️ Messages cleared. Send new messages to broadcast.",
+                reply_markup=InlineKeyboardMarkup(keyboard),
+                parse_mode="Markdown"
+            )
+            return
+
+        if data == "batch_send":
+            messages = batch_data.get('messages', [])
+            if not messages:
+                await query.answer("⚠️ Pehle kam se kam 1 message send karein!", show_alert=True)
+                return
+
+            await query.answer("Starting broadcast...")
+            session_data = context.user_data.pop('batch_broadcast')
+            await self.send_batch_broadcast(update, context, session_data)
+
+    async def send_batch_broadcast(self, update: Update, context: ContextTypes.DEFAULT_TYPE, batch_data: dict):
+        """Execute the batch broadcast to all registered channels"""
+        try:
+            channels = self.db.get_registered_channels()
+            messages = batch_data.get('messages', [])
+            should_pin = batch_data.get('should_pin', False)
+            silent_pin = batch_data.get('silent_pin', False)
+
+            status_msg = await update.effective_message.reply_text(
+                f"🔄 Starting batch broadcast: {len(messages)} messages to {len(channels)} channels..."
+            )
+
+            successful_broadcasts = 0
+            failed_broadcasts = 0
+            broadcast_results = {}
+            broadcast_id = f"batch_{int(time.time())}"
+
+            for channel in channels:
+                channel_id, channel_name, channel_username, _, _, _, _ = channel
+                channel_sent_ids = []
+
+                for msg_info in messages:
+                    try:
+                        sent_msg = await context.bot.copy_message(
+                            chat_id=channel_id,
+                            from_chat_id=msg_info['chat_id'],
+                            message_id=msg_info['message_id']
+                        )
+                        channel_sent_ids.append(sent_msg.message_id)
+
+                        if should_pin:
+                            try:
+                                await context.bot.pin_chat_message(
+                                    chat_id=channel_id,
+                                    message_id=sent_msg.message_id,
+                                    disable_notification=silent_pin
+                                )
+                                try:
+                                    await context.bot.delete_message(
+                                        chat_id=channel_id,
+                                        message_id=sent_msg.message_id + 1
+                                    )
+                                except Exception:
+                                    pass
+                            except Exception as pin_err:
+                                logger.warning(f"Pin failed in {channel_id}: {pin_err}")
+
+                        await asyncio.sleep(0.3)
+                    except Exception as e:
+                        logger.error(f"Error sending batch msg to {channel_id}: {e}")
+
+                if channel_sent_ids:
+                    successful_broadcasts += 1
+                    broadcast_results[channel_id] = {
+                        'name': channel_name,
+                        'status': 'success',
+                        'message_ids': channel_sent_ids
+                    }
+                else:
+                    failed_broadcasts += 1
+                    broadcast_results[channel_id] = {
+                        'name': channel_name,
+                        'status': 'failed',
+                        'reason': 'All messages failed'
+                    }
+
+                # Update progress periodically
+                if (successful_broadcasts + failed_broadcasts) % 3 == 0 or (successful_broadcasts + failed_broadcasts) == len(channels):
+                    try:
+                        await status_msg.edit_text(
+                            f"🔄 Batch Broadcasting...\n"
+                            f"✅ Successful Channels: {successful_broadcasts}\n"
+                            f"❌ Failed Channels: {failed_broadcasts}\n"
+                            f"📊 Progress: {successful_broadcasts + failed_broadcasts}/{len(channels)}"
+                        )
+                    except Exception:
+                        pass
+
+            # Save to MongoDB
+            original_message_ids = [m['message_id'] for m in messages]
+            self.db.save_broadcast(
+                broadcast_id,
+                broadcast_results,
+                original_message_id=original_message_ids,
+                completion_message_id=status_msg.message_id
+            )
+
+            pin_info = "\n📌 Pinned: Yes (Service alerts auto-deleted)" if should_pin else ""
+            result_message = f"""
+📢 **Batch Broadcast Completed**
+
+📊 Results:
+• Total Channels: {len(channels)}
+• Messages per Channel: {len(messages)}
+• Total Messages Sent: {successful_broadcasts * len(messages)}
+• ✅ Successful Channels: {successful_broadcasts}
+• ❌ Failed Channels: {failed_broadcasts}{pin_info}
+
+💾 Broadcast ID: `{broadcast_id}`
+
+To delete ALL these messages from all channels:
+• `/del {broadcast_id}` - Using broadcast ID
+• Or reply to this message with `/del`
+"""
+            await status_msg.edit_text(result_message)
+
+        except Exception as e:
+            logger.error(f"Batch broadcast execution error: {e}")
+            await update.effective_message.reply_text("❌ Error during batch broadcast execution.")
 
 async def ban_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Handle /ban command"""
@@ -650,3 +982,111 @@ async def delete_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     except Exception as e:
         logger.error(f"Delete command error: {e}")
         await update.message.reply_text("❌ Error processing delete command.")
+
+async def blacklist_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Handle /blacklist command (adds to DB and applies bans across all channels)"""
+    try:
+        if not context.args:
+            await update.message.reply_text("❌ Usage: /blacklist <user_id>")
+            return
+        
+        user_id_str = context.args[0]
+        if not user_id_str.isdigit():
+            await update.message.reply_text("❌ Invalid user ID. Must be numeric.")
+            return
+            
+        user_id = int(user_id_str)
+        bot_instance = context.bot_data['bot_instance']
+        
+        # Add to DB
+        bot_instance.db.add_banned_user(user_id)
+        
+        if not hasattr(bot_instance, 'ban_manager'):
+            bot_instance.ban_manager = UserBanManager(bot_instance.db)
+            
+        # Ban across all channels
+        await bot_instance.ban_manager.ban_user_from_all_channels(update, context, user_id_str)
+        
+    except Exception as e:
+        logger.error(f"Blacklist command error: {e}")
+        await update.message.reply_text("❌ Error processing blacklist command.")
+
+async def unblacklist_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Handle /unblacklist command"""
+    try:
+        if not context.args:
+            await update.message.reply_text("❌ Usage: /unblacklist <user_id>")
+            return
+            
+        user_id_str = context.args[0]
+        if not user_id_str.isdigit():
+            await update.message.reply_text("❌ Invalid user ID.")
+            return
+            
+        user_id = int(user_id_str)
+        bot_instance = context.bot_data['bot_instance']
+        
+        bot_instance.db.remove_banned_user(user_id)
+        await update.message.reply_text(f"✅ User {user_id} removed from the global blacklist database.")
+        
+    except Exception as e:
+        logger.error(f"Unblacklist command error: {e}")
+        await update.message.reply_text("❌ Error processing unblacklist command.")
+
+async def syncbans_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Handle /syncbans command to ban all DB users from all channels"""
+    try:
+        bot_instance = context.bot_data['bot_instance']
+        banned_users = bot_instance.db.get_all_banned_users()
+        channels = bot_instance.db.get_registered_channels()
+        
+        if not banned_users:
+            await update.message.reply_text("ℹ️ No users in the global blacklist database.")
+            return
+            
+        if not channels:
+            await update.message.reply_text("ℹ️ No registered channels found.")
+            return
+            
+        status_msg = await update.message.reply_text(f"🔄 Syncing {len(banned_users)} banned users across {len(channels)} channels...")
+        
+        successful_bans = 0
+        failed_bans = 0
+        
+        for user_id in banned_users:
+            for channel in channels:
+                channel_id = channel[0]
+                try:
+                    await context.bot.ban_chat_member(chat_id=channel_id, user_id=user_id)
+                    successful_bans += 1
+                except Exception:
+                    failed_bans += 1
+                await asyncio.sleep(0.1) # Prevent rate limits
+                
+        await status_msg.edit_text(f"✅ Sync complete!\n\nSuccessful bans: {successful_bans}\nFailed/Already Banned: {failed_bans}")
+        
+    except Exception as e:
+        logger.error(f"Syncbans command error: {e}")
+        await update.message.reply_text("❌ Error processing syncbans command.")
+
+async def batch_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Handle /batch command"""
+    try:
+        bot_instance = context.bot_data['bot_instance']
+        if not hasattr(bot_instance, 'ban_manager'):
+            bot_instance.ban_manager = UserBanManager(bot_instance.db)
+        await bot_instance.ban_manager.start_batch(update, context)
+    except Exception as e:
+        logger.error(f"Batch command error: {e}")
+        await update.message.reply_text("❌ Error processing batch command.")
+
+async def batch_callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Handle batch broadcast inline buttons"""
+    try:
+        bot_instance = context.bot_data['bot_instance']
+        if not hasattr(bot_instance, 'ban_manager'):
+            bot_instance.ban_manager = UserBanManager(bot_instance.db)
+        await bot_instance.ban_manager.handle_batch_callback(update, context)
+    except Exception as e:
+        logger.error(f"Batch callback error: {e}")
+

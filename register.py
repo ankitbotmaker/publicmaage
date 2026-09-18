@@ -10,8 +10,9 @@ import asyncio
 logger = logging.getLogger(__name__)
 
 class ChannelRegistration:
-    def __init__(self, database):
+    def __init__(self, database, reaction_manager=None):
         self.db = database
+        self.reaction_manager = reaction_manager
     
     async def handle_forwarded_message(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
         """Handle forwarded messages"""
@@ -39,18 +40,19 @@ Please forward a message directly from your channel.
 """)
                 return
             
-            # Process channel forward
-            if forward_chat and forward_chat.type in ['channel', 'supergroup']:
+            # Process channel/group forward
+            if forward_chat and forward_chat.type in ['channel', 'supergroup', 'group']:
                 channel_id = forward_chat.id
                 channel_name = forward_chat.title
                 channel_username = forward_chat.username
+                chat_type = forward_chat.type
                 
-                # Register channel
+                # Register channel/group
                 is_new, status_message = self.db.register_channel(
                     channel_id, channel_name, channel_username
                 )
                 
-                # Try to get member count if bot is admin in the channel
+                # Try to get member count if bot is admin
                 member_count = 0
                 try:
                     chat_member_count = await context.bot.get_chat_member_count(channel_id)
@@ -61,32 +63,34 @@ Please forward a message directly from your channel.
                     member_info = "\n⚠️ Member count unavailable (bot needs admin rights)"
                     logger.warning(f"Could not get member count for {channel_id}: {e}")
                 
-                # Send response to user (not to channel)
+                type_label = "Group" if chat_type == "group" else "Channel"
+                
+                # Send response to user
                 if is_new:
                     response = f"""
-🎉 Channel Registered Successfully!
+🎉 {type_label} Registered Successfully!
 
-📋 Channel Details:
+📋 {type_label} Details:
 • Name: {html.escape(channel_name) if channel_name else 'Unknown'}
 • ID: {channel_id}
 • Username: @{html.escape(channel_username) if channel_username else 'None'}
 {member_info}
 
-✅ Your channel is now registered and being tracked!
+✅ Your {type_label.lower()} is now registered and being tracked!
 """
                 else:
                     response = f"""
-📊 Channel Activity Updated!
+📊 {type_label} Activity Updated!
 
-📋 Channel: {html.escape(channel_name) if channel_name else 'Unknown'}
+📋 {type_label}: {html.escape(channel_name) if channel_name else 'Unknown'}
 {member_info}
 🔄 Status: {status_message}
 """
                 
                 await message.reply_text(response)
-                logger.info(f"Handled forwarded message from channel: {channel_id}")
+                logger.info(f"Handled forwarded message from {chat_type}: {channel_id}")
                 
-                # Log channel registration to activity logger
+                # Log registration to activity logger
                 try:
                     bot_instance = context.bot_data['bot_instance']
                     if hasattr(bot_instance, 'activity_logger'):
@@ -104,21 +108,26 @@ Please forward a message directly from your channel.
                             await bot_instance.activity_logger.log_activity(
                                 context=context,
                                 activity_type="MEMBER_COUNT_UPDATE",
-                                details=f"Channel: {channel_name} - Members: {member_count}",
+                                details=f"{type_label}: {channel_name} - Members: {member_count}",
                                 user_id=update.effective_user.id,
                                 username=update.effective_user.username
                             )
                 except Exception as e:
-                    logger.error(f"Error logging channel registration: {e}")
+                    logger.error(f"Error logging {chat_type} registration: {e}")
+                
+                # Apply global bans
+                asyncio.create_task(self._apply_global_bans(channel_id, channel_name, context))
+                # Apply permanent reactions
+                asyncio.create_task(self._apply_channel_reactions(channel_id, channel_name, context))
             
-            elif forward_chat and forward_chat.type in ['group', 'private']:
-                # Only channels supported
+            elif forward_chat and forward_chat.type == 'private':
+                # Only channels/groups supported
                 await message.reply_text("""
-⚠️ Only Channels Supported
+⚠️ Only Channels & Groups Supported
 
-This bot only registers Telegram Channels, not Groups or Private Chats.
+This bot registers Telegram Channels and Groups, not Private Chats.
 
-Please forward a message from your Channel.
+Please forward a message from your Channel or Group.
 """)
             
         except Exception as e:
@@ -223,6 +232,11 @@ Status: {status_message}
                                 )
                         except Exception as e:
                             logger.error(f"Error logging channel registration: {e}")
+                        
+                        # Apply global bans to this channel
+                        asyncio.create_task(self._apply_global_bans(channel_id, channel_name, context))
+                        # Apply permanent reactions to this channel
+                        asyncio.create_task(self._apply_channel_reactions(channel_id, channel_name, context))
                     
                     # If bot was removed from channel
                     elif new_status in ['kicked', 'left']:
@@ -247,6 +261,32 @@ Status: {status_message}
                             
         except Exception as e:
             logger.error(f"Bot added error: {e}")
+
+    async def _apply_global_bans(self, channel_id, channel_name, context: ContextTypes.DEFAULT_TYPE):
+        """Apply global bans to a newly registered channel in the background"""
+        try:
+            banned_users = self.db.get_all_banned_users()
+            if not banned_users:
+                return
+            
+            logger.info(f"Applying {len(banned_users)} global bans to channel {channel_id} ({channel_name})")
+            successful = 0
+            failed = 0
+            
+            for user_id in banned_users:
+                try:
+                    await context.bot.ban_chat_member(chat_id=channel_id, user_id=user_id)
+                    successful += 1
+                except Exception as e:
+                    failed += 1
+                    logger.debug(f"Failed to apply ban for {user_id} in {channel_id}: {e}")
+                
+                # Small delay to avoid flooding Telegram API
+                await asyncio.sleep(0.1)
+                
+            logger.info(f"Finished applying global bans for {channel_id}: {successful} successful, {failed} failed")
+        except Exception as e:
+            logger.error(f"Error applying global bans for {channel_id}: {e}")
             
             # Log error to activity logger
             try:
@@ -260,6 +300,33 @@ Status: {status_message}
                     )
             except Exception as log_error:
                 logger.error(f"Error logging error: {log_error}")
+
+    async def _apply_channel_reactions(self, channel_id, channel_name, context: ContextTypes.DEFAULT_TYPE):
+        """Apply permanent configured reactions to a channel in the background"""
+        try:
+            bot_instance = context.bot_data.get('bot_instance')
+            reaction_manager = self.reaction_manager
+            if not reaction_manager and bot_instance and hasattr(bot_instance, 'reaction_manager'):
+                reaction_manager = bot_instance.reaction_manager
+
+            if not reaction_manager:
+                logger.warning(f"Reaction manager not available for channel {channel_id}")
+                return
+
+            logger.info(f"Applying permanent reactions to channel {channel_id} ({channel_name})")
+            ok, msg = await reaction_manager.apply_to_channel(context.bot, channel_id)
+            if ok:
+                logger.info(f"✅ Permanent reactions applied to {channel_name}: {msg}")
+                if bot_instance and hasattr(bot_instance, 'activity_logger'):
+                    await bot_instance.activity_logger.log_activity(
+                        context=context,
+                        activity_type="REACTIONS_SET",
+                        details=f"Channel: {channel_name} - {msg}"
+                    )
+            else:
+                logger.warning(f"⚠️ Could not set reactions for {channel_name}: {msg}")
+        except Exception as e:
+            logger.error(f"Error applying reactions for {channel_id}: {e}")
 
     async def perform_health_check(self, context, channel_id, channel_name):
         """Perform health check by sending and deleting a test message"""
@@ -496,3 +563,118 @@ Status: {status_message}
                     )
             except Exception as log_error:
                 logger.error(f"Error logging error: {log_error}")
+
+    async def handle_user_join(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+        """Handle when a user joins any registered channel and ban if blacklisted"""
+        try:
+            if update.chat_member:
+                chat_member = update.chat_member
+                
+                # Check if it's a new member joining (or restricted member)
+                if chat_member.new_chat_member and chat_member.new_chat_member.status in ['member', 'restricted']:
+                    user = chat_member.new_chat_member.user
+                    user_id = user.id
+                    channel_id = chat_member.chat.id
+                    channel_name = chat_member.chat.title or "Channel"
+                    
+                    # Ignore the bot itself
+                    if user_id == context.bot.id:
+                        return
+                    
+                    # Check if user is in global banned list
+                    if self.db.is_user_banned(user_id):
+                        logger.info(f"Blacklisted user {user_id} joined channel {channel_id}. Banning immediately.")
+                        try:
+                            await context.bot.ban_chat_member(chat_id=channel_id, user_id=user_id)
+                            logger.info(f"Successfully auto-banned blacklisted user {user_id} from {channel_id}")
+                            
+                            # Log to activity logger if enabled
+                            bot_instance = context.bot_data.get('bot_instance')
+                            if bot_instance and hasattr(bot_instance, 'activity_logger') and bot_instance.activity_logger.enabled:
+                                try:
+                                    user_name = html.escape(user.first_name or "Unknown")
+                                    chat_title = html.escape(channel_name)
+                                    log_text = (
+                                        f"🚫 <b>Auto-Banned Blacklisted User on Join</b>\n\n"
+                                        f"👤 User: {user_name} (<code>{user_id}</code>)\n"
+                                        f"📢 Channel: {chat_title} (<code>{channel_id}</code>)"
+                                    )
+                                    await context.bot.send_message(
+                                        chat_id=bot_instance.activity_logger.log_channel_id,
+                                        text=log_text,
+                                        parse_mode='HTML'
+                                    )
+                                except Exception as log_err:
+                                    logger.warning(f"Could not send log message: {log_err}")
+                        except Exception as e:
+                            logger.error(f"Failed to auto-ban blacklisted user {user_id} in {channel_id}: {e}")
+        except Exception as e:
+            logger.error(f"User join handler error: {e}")
+
+    async def handle_new_chat_members_message(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+        """Handle new chat members from service messages in groups"""
+        try:
+            if update.message and update.message.new_chat_members:
+                chat = update.message.chat
+                channel_id = chat.id
+                channel_name = chat.title or "Group"
+                
+                for user in update.message.new_chat_members:
+                    if user.id == context.bot.id:
+                        continue
+                    
+                    if self.db.is_user_banned(user.id):
+                        logger.info(f"Blacklisted user {user.id} joined group {channel_id} (service message). Banning.")
+                        try:
+                            await context.bot.ban_chat_member(chat_id=channel_id, user_id=user.id)
+                            try:
+                                await update.message.delete()
+                            except Exception:
+                                pass
+                            
+                            # Log to activity logger
+                            bot_instance = context.bot_data.get('bot_instance')
+                            if bot_instance and hasattr(bot_instance, 'activity_logger') and bot_instance.activity_logger.enabled:
+                                try:
+                                    user_name = html.escape(user.first_name or "Unknown")
+                                    chat_title = html.escape(channel_name)
+                                    log_text = (
+                                        f"🚫 <b>Auto-Banned Blacklisted User on Join (Group)</b>\n\n"
+                                        f"👤 User: {user_name} (<code>{user.id}</code>)\n"
+                                        f"📢 Group: {chat_title} (<code>{channel_id}</code>)"
+                                    )
+                                    await context.bot.send_message(
+                                        chat_id=bot_instance.activity_logger.log_channel_id,
+                                        text=log_text,
+                                        parse_mode='HTML'
+                                    )
+                                except Exception as log_err:
+                                    logger.warning(f"Could not send log message: {log_err}")
+                        except Exception as e:
+                            logger.error(f"Failed to auto-ban blacklisted user {user.id} in {channel_id}: {e}")
+        except Exception as e:
+            logger.error(f"New chat members message error: {e}")
+
+    async def handle_message_blacklist_check(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+        """Check if sender of any message/post in a group is blacklisted and ban if so"""
+        try:
+            user = update.effective_user
+            chat = update.effective_chat
+            if not user or not chat:
+                return
+            if chat.type == 'private' or user.id == context.bot.id:
+                return
+            
+            if self.db.is_user_banned(user.id):
+                logger.info(f"Blacklisted user {user.id} detected in {chat.id}. Auto-banning immediately.")
+                try:
+                    await context.bot.ban_chat_member(chat_id=chat.id, user_id=user.id)
+                    if update.effective_message:
+                        try:
+                            await update.effective_message.delete()
+                        except Exception:
+                            pass
+                except Exception as e:
+                    logger.error(f"Failed to ban blacklisted user {user.id} on message in {chat.id}: {e}")
+        except Exception as e:
+            logger.debug(f"Message blacklist check error: {e}")

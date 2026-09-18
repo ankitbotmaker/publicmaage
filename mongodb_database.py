@@ -22,13 +22,16 @@ class MongoDBDatabase:
             self.channels = self.db['channels']
             self.member_counts = self.db['member_counts']
             self.broadcasts = self.db['broadcasts']
-            self.broadcast_msg_map = self.db['broadcast_msg_map']
+            self.banned_users = self.db['banned_users']
+            self.bot_admins = self.db['bot_admins']
+            self.settings = self.db['settings']
             
             # Create indexes
             self.channels.create_index('channel_id', unique=True)
             self.member_counts.create_index([('channel_id', 1), ('record_date', -1)])
-            self.broadcasts.create_index('broadcast_id', unique=True)
-            self.broadcast_msg_map.create_index('message_id', unique=True)
+            self.banned_users.create_index('user_id', unique=True)
+            self.bot_admins.create_index('user_id', unique=True)
+            self.settings.create_index('setting_name', unique=True)
             
             logger.info("✅ MongoDB initialized successfully")
         except Exception as e:
@@ -149,6 +152,36 @@ class MongoDBDatabase:
         except Exception as e:
             logger.error(f"❌ Remove channel error: {e}")
             return False
+
+    def add_bot_admin(self, user_id: int):
+        """Add a user as a bot admin"""
+        try:
+            self.bot_admins.update_one(
+                {'user_id': user_id},
+                {'$set': {'user_id': user_id, 'added_at': datetime.now()}},
+                upsert=True
+            )
+            return True
+        except Exception as e:
+            logger.error(f"❌ Add bot admin error: {e}")
+            return False
+
+    def remove_bot_admin(self, user_id: int):
+        """Remove a user from bot admins"""
+        try:
+            result = self.bot_admins.delete_one({'user_id': user_id})
+            return result.deleted_count > 0
+        except Exception as e:
+            logger.error(f"❌ Remove bot admin error: {e}")
+            return False
+
+    def get_bot_admins(self):
+        """Get list of all dynamic bot admin user IDs"""
+        try:
+            return [doc['user_id'] for doc in self.bot_admins.find()]
+        except Exception as e:
+            logger.error(f"❌ Get bot admins error: {e}")
+            return []
     
     def deactivate_channel(self, channel_id):
         """Deactivate a channel instead of removing it (alternative approach)"""
@@ -281,26 +314,27 @@ class MongoDBDatabase:
             logger.error(f"Cleanup error: {e}")
             return 0
     
-    # ==================== BROADCAST FUNCTIONS ====================
-    
-    def save_broadcast(self, broadcast_id, broadcast_results):
-        """Save broadcast data to MongoDB (persistent storage)"""
+    # ─────────────────── BROADCAST FUNCTIONS ───────────────────
+
+    def save_broadcast(self, broadcast_id, broadcast_results, original_message_id=None, completion_message_id=None):
+        """Save broadcast data to MongoDB so it survives bot restarts"""
         try:
+            doc = {
+                'broadcast_id': broadcast_id,
+                'results': broadcast_results,
+                'original_message_id': original_message_id,
+                'completion_message_id': completion_message_id,
+                'created_at': datetime.now()
+            }
             self.broadcasts.update_one(
                 {'broadcast_id': broadcast_id},
-                {
-                    '$set': {
-                        'broadcast_id': broadcast_id,
-                        'results': broadcast_results,
-                        'created_at': datetime.now()
-                    }
-                },
+                {'$set': doc},
                 upsert=True
             )
-            logger.info(f"✅ Broadcast saved to MongoDB: {broadcast_id}")
+            logger.info(f"✅ Broadcast saved to DB: {broadcast_id}")
         except Exception as e:
             logger.error(f"❌ Save broadcast error: {e}")
-    
+
     def get_broadcast(self, broadcast_id):
         """Get broadcast data from MongoDB"""
         try:
@@ -311,46 +345,150 @@ class MongoDBDatabase:
         except Exception as e:
             logger.error(f"❌ Get broadcast error: {e}")
             return None
-    
-    def delete_broadcast(self, broadcast_id):
-        """Delete broadcast data from MongoDB after deletion"""
+
+    def get_broadcast_id_by_message(self, message_id):
+        """Find broadcast_id using original message ID or completion message ID"""
         try:
-            self.broadcasts.delete_one({'broadcast_id': broadcast_id})
-            logger.info(f"✅ Broadcast deleted from MongoDB: {broadcast_id}")
-        except Exception as e:
-            logger.error(f"❌ Delete broadcast error: {e}")
-    
-    def save_msg_to_broadcast_map(self, message_id, broadcast_id):
-        """Map original message ID to broadcast ID"""
-        try:
-            self.broadcast_msg_map.update_one(
-                {'message_id': message_id},
-                {'$set': {'message_id': message_id, 'broadcast_id': broadcast_id}},
-                upsert=True
-            )
-        except Exception as e:
-            logger.error(f"❌ Save msg map error: {e}")
-    
-    def get_broadcast_id_by_msg(self, message_id):
-        """Get broadcast ID using original message ID"""
-        try:
-            doc = self.broadcast_msg_map.find_one({'message_id': message_id})
+            doc = self.broadcasts.find_one({
+                '$or': [
+                    {'original_message_id': message_id},
+                    {'completion_message_id': message_id}
+                ]
+            })
             if doc:
                 return doc.get('broadcast_id')
             return None
         except Exception as e:
-            logger.error(f"❌ Get broadcast ID by msg error: {e}")
+            logger.error(f"❌ Get broadcast by message error: {e}")
             return None
-    
-    def delete_msg_broadcast_map(self, broadcast_id):
-        """Remove message-to-broadcast mapping after deletion"""
+
+    def delete_broadcast(self, broadcast_id):
+        """Delete broadcast record from MongoDB after deletion"""
         try:
-            self.broadcast_msg_map.delete_many({'broadcast_id': broadcast_id})
+            self.broadcasts.delete_one({'broadcast_id': broadcast_id})
+            logger.info(f"🗑️ Broadcast deleted from DB: {broadcast_id}")
         except Exception as e:
-            logger.error(f"❌ Delete msg map error: {e}")
-    
+            logger.error(f"❌ Delete broadcast error: {e}")
+
+    # ────────────────────────────────────────────────────────────
+
     def close(self):
         """Close MongoDB connection"""
         if self.client:
             self.client.close()
             logger.info("MongoDB connection closed.")
+
+    # ─────────────────── BAN FUNCTIONS ───────────────────
+
+    def add_banned_user(self, user_id: int):
+        """Add a user to the global banned list"""
+        try:
+            self.banned_users.update_one(
+                {'user_id': user_id},
+                {'$set': {'user_id': user_id, 'banned_at': datetime.now()}},
+                upsert=True
+            )
+            logger.info(f"User {user_id} added to global banned list.")
+        except Exception as e:
+            logger.error(f"Error adding banned user: {e}")
+
+    def remove_banned_user(self, user_id: int):
+        """Remove a user from the global banned list"""
+        try:
+            self.banned_users.delete_one({'user_id': user_id})
+            logger.info(f"User {user_id} removed from global banned list.")
+        except Exception as e:
+            logger.error(f"Error removing banned user: {e}")
+
+    def get_all_banned_users(self) -> list:
+        """Get all globally banned user IDs"""
+        try:
+            docs = self.banned_users.find({}, {'user_id': 1, '_id': 0})
+            return [doc['user_id'] for doc in docs]
+        except Exception as e:
+            logger.error(f"Error fetching banned users: {e}")
+            return []
+
+    def is_user_banned(self, user_id: int) -> bool:
+        """Check if a specific user ID is in the global banned list"""
+        try:
+            return self.banned_users.find_one({'user_id': int(user_id)}) is not None
+        except Exception as e:
+            logger.error(f"Error checking if user {user_id} is banned: {e}")
+            return False
+
+    # ---------- Bot token & user tracking helpers ----------
+    def add_bot_token(self, token: str, added_by: int) -> None:
+        """Store a child‑bot token.
+        If the token already exists it updates the admin who added it.
+        """
+        try:
+            self.db.bots.update_one(
+                {"token": token},
+                {"$set": {"added_by": added_by, "added_at": datetime.utcnow()}},
+                upsert=True,
+            )
+            logger.info(f"✅ Bot token stored/updated: {token[:4]}••••{token[-4:]}")
+        except Exception as e:
+            logger.error(f"❌ add_bot_token error: {e}")
+            raise
+
+    def get_all_bot_tokens(self) -> list[str]:
+        """Return a list of every stored child‑bot token."""
+        try:
+            return [doc["token"] for doc in self.db.bots.find({}, {"token": 1, "_id": 0})]
+        except Exception as e:
+            logger.error(f"❌ get_all_bot_tokens error: {e}")
+            return []
+
+    def add_user_for_bot(self, bot_token: str, user_id: int) -> None:
+        """Register a Telegram user ID that has interacted with a specific bot.
+        Duplicate entries are ignored thanks to an upsert with $setOnInsert.
+        """
+        try:
+            self.db.bot_users.update_one(
+                {"bot_token": bot_token, "user_id": user_id},
+                {"$setOnInsert": {"added_at": datetime.utcnow()}},
+                upsert=True,
+            )
+            logger.info(f"✅ User {user_id} added for bot {bot_token[:4]}••••{bot_token[-4:]}")
+        except Exception as e:
+            logger.error(f"❌ add_user_for_bot error: {e}")
+            raise
+
+    def get_user_ids_for_bot(self, bot_token: str) -> list[int]:
+        """Fetch all user IDs that ever used the given bot token."""
+        try:
+            cursor = self.db.bot_users.find({"bot_token": bot_token}, {"user_id": 1, "_id": 0})
+            return [doc["user_id"] for doc in cursor]
+        except Exception as e:
+            logger.error(f"❌ get_user_ids_for_bot error: {e}")
+            return []
+
+    # ---------- Channel Reaction settings ----------
+    def get_allowed_reactions(self) -> list:
+        """Get globally configured allowed reactions for channels"""
+        try:
+            doc = self.settings.find_one({'setting_name': 'allowed_reactions'})
+            if doc and 'reactions' in doc and doc['reactions']:
+                return doc['reactions']
+            # Default 5 reactions if not set
+            return ["👍", "❤️", "🔥", "🎉", "🥰"]
+        except Exception as e:
+            logger.error(f"❌ Error fetching allowed reactions: {e}")
+            return ["👍", "❤️", "🔥", "🎉", "🥰"]
+
+    def set_allowed_reactions(self, reactions: list) -> bool:
+        """Set globally configured allowed reactions for channels"""
+        try:
+            self.settings.update_one(
+                {'setting_name': 'allowed_reactions'},
+                {'$set': {'reactions': reactions, 'updated_at': datetime.utcnow()}},
+                upsert=True
+            )
+            logger.info(f"✅ Allowed reactions updated in DB: {reactions}")
+            return True
+        except Exception as e:
+            logger.error(f"❌ Error saving allowed reactions: {e}")
+            return False
+

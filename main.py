@@ -2,17 +2,21 @@
 import logging
 import os
 from config import BOT_TOKEN, MONGODB_URL, ADMIN_IDS, LOG_CHANNEL_ID, PORT
-from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
-from telegram.ext import Application, CommandHandler, MessageHandler, filters, ChatMemberHandler, ContextTypes, CallbackQueryHandler
+from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, BotCommand
+from telegram.ext import Application, CommandHandler, MessageHandler, filters, ChatMemberHandler, ContextTypes, CallbackQueryHandler, ChatJoinRequestHandler, ConversationHandler, ApplicationHandlerStop
 from mongodb_database import MongoDBDatabase
 from register import ChannelRegistration
-from ban import ban_command, unban_command, broadcast_command, delete_command
+from ban import ban_command, unban_command, broadcast_command, delete_command, blacklist_command, unblacklist_command, syncbans_command, batch_command, batch_callback_handler
 from growth import GrowthAnalyzer, scheduled_member_count_update, growth_command, top_command, stats_command
 from logger import ActivityLogger
 from link import LinkGenerator, link_command
 from admin_manager import AdminManager
 from message_cleaner import MessageCleaner, rf_command, confirm_rf_command
 from forward import MessageForwarder, forward_command, stop_command, tasks_command  # Updated imports
+from father_broadcast import FatherBroadcastManager
+from clone import CloneManager, get_clone_conversation_handler
+from session_manager import SessionManager
+from reaction_manager import ReactionManager
 from flask import Flask
 from threading import Thread
 import time
@@ -44,98 +48,142 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
+DYNAMIC_ADMIN_IDS = set()
 
 def is_admin(user_id: int) -> bool:
     """Check if user is admin"""
-    return user_id in ADMIN_IDS
+    return user_id in ADMIN_IDS or user_id in DYNAMIC_ADMIN_IDS
 
 async def admin_only(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Send message for non-admin users"""
     if update.message:
-        await update.message.reply_text("❌ You don't have permission to use this command.")
+        await update.effective_message.reply_text("❌ You don't have permission to use this command.")
     return False
 
 class ChannelRegistrationBot:
     def __init__(self):
         self.db = MongoDBDatabase()
-        self.registration = ChannelRegistration(self.db)
+        
+        # Load dynamic admins from DB
+        try:
+            dynamic_admins = self.db.get_bot_admins()
+            for admin_id in dynamic_admins:
+                DYNAMIC_ADMIN_IDS.add(admin_id)
+            logger.info(f"Loaded {len(dynamic_admins)} dynamic bot admins from DB")
+        except Exception as e:
+            logger.error(f"Error loading dynamic bot admins: {e}")
+            
+        self.reaction_manager = ReactionManager(self.db)
+        self.registration = ChannelRegistration(self.db, self.reaction_manager)
         self.growth_analyzer = GrowthAnalyzer(self.db)
         self.activity_logger = ActivityLogger(LOG_CHANNEL_ID)
         self.link_generator = LinkGenerator(self.db)
         self.admin_manager = AdminManager(self.db)
         self.message_cleaner = MessageCleaner(self.db)
         self.message_forwarder = MessageForwarder(self.db, LOG_CHANNEL_ID)  # Initialize forwarder with log channel
+        self.father_broadcast = FatherBroadcastManager(self.db)
+        self.clone_manager = CloneManager(self.db, self.message_forwarder)  # Initialize clone manager
+        self.session_manager = SessionManager(self.db)  # Pyrogram session for pending requests
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Start command"""
+    if not is_admin(update.effective_user.id):
+        await update.effective_message.reply_text("Bot is off")
+        return
+
     # Log command usage
     bot_instance = context.bot_data['bot_instance']
     await bot_instance.activity_logger.log_command_usage(
         context, "start", update.effective_user.id, update.effective_user.username
     )
     
-    welcome_message = """
-🤖 Channel Management Bot
+    welcome_message = """🤖 *Channel Management Bot*
 
-How to use:
+*How to use:*
 1. Add me to your channel as admin
 2. Or forward a message from your channel
 3. Your channel will be registered automatically!
 
-Available Commands:
-/help - See all commands
-"""
-    await update.message.reply_text(welcome_message)
+📋 *Available Commands:*
+• /help - Full command guide
+• /reactions - View configured permanent reactions
+• /setreactions - Set permanent reactions (e.g. `/setreactions 👍 ❤️ 🔥 🎉 🥰`)
+• /applyreactions - Sync reactions to all channels
+• /list - View all registered channels
+• /broadcast - Broadcast message (reply to msg)
+• /batch - Multi-message batch broadcast
+• /forward - Forward message range
+• /clone - Clone channel
+• /pending - Approve join requests
+• /stats - Channel statistics"""
+    await update.effective_message.reply_text(welcome_message, parse_mode='Markdown')
 
 async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Help command"""
+    if not is_admin(update.effective_user.id):
+        await update.effective_message.reply_text("Bot is off")
+        return
+
     # Log command usage
     bot_instance = context.bot_data['bot_instance']
     await bot_instance.activity_logger.log_command_usage(
         context, "help", update.effective_user.id, update.effective_user.username
     )
     
-    help_text = """
-📖 **Help Guide**
-
-**Registration Methods:**
-1. Add bot to channel as admin
-2. Forward any message from channel to bot
-
-**Channel Management:**
-/list - View all channels
-/link - Generate channel links
-/update - Health check & clean inactive channels
-
-**Admin Management:**
-/newadmin <user_id> - Add user as admin to all channels
-/removeadmin <user_id> - Remove admin rights
-
-**Ban Management:**
-/ban <user_id> - Ban user from all channels
-/unban <user_id> - Unban user from all channels
-
-**Broadcast System:**
-/broadcast - Reply to a message to broadcast it
-/del - Delete broadcasted messages
-
-**Growth Analytics:**
-/growth - Growth analysis
-/top - Top performing channels
-/stats - Detailed statistics
-
-**Message Tools:**
-/rf <link> - Delete specific message
-/forward - Forward message range (with word replacement!)
-/stop <task_id> - Stop forwarding task
-/tasks - List active forwarding tasks
-
-**Utility:**
-/member_update - Manual member count update
-
-**Note:** All commands are admin-only except /start and /help
-"""
-    await update.message.reply_text(help_text)
+    help_text = (
+        "📖 *Help Guide*\n\n"
+        "✅ Sabhi commands DM + Channel + Group mein kaam karte hain!\n\n"
+        "*📌 Registration Methods:*\n"
+        "1. Add bot to channel/group as admin\n"
+        "2. Forward any message from channel/group to bot\n\n"
+        "*📢 Channel Management:*\n"
+        "/list - View all registered channels\n"
+        "/link - Generate channel invite links\n"
+        "/update - Health check & clean inactive channels\n\n"
+        "*👮 Admin Management:*\n"
+        "/newadmin <user_id> - Add admin to all channels\n"
+        "/removeadmin <user_id> - Remove admin rights\n"
+        "/addbotadmin <user_id> - Add bot admin\n"
+        "/delbotadmin <user_id> - Remove bot admin\n\n"
+        "*🚫 Ban Management:*\n"
+        "/ban <user_id> - Ban user from all channels\n"
+        "/unban <user_id> - Unban user\n"
+        "/blacklist <user_id> - Add to global blacklist silently\n"
+        "/unblacklist <user_id> - Remove from blacklist\n"
+        "/syncbans - Sync bans across all channels\n\n"
+        "*📣 Broadcast System:*\n"
+        "/broadcast - Reply to a message to broadcast (use -pin to pin)\n"
+        "/batch - Interactive multi-message batch broadcast (use -pin to pin)\n"
+        "/fbroadcast - Father broadcast system\n"
+        "/del - Delete broadcasted messages\n\n"
+        "*📊 Growth Analytics:*\n"
+        "/growth - Growth analysis\n"
+        "/top - Top performing channels\n"
+        "/stats - Detailed statistics\n\n"
+        "*⏳ Pending Requests (User Session required):*\n"
+        "/login - Interactive login for user session\n"
+        "/pending [channel_id] - Approve pending join requests\n"
+        "/logout - Remove saved user session\n\n"
+        "*🔧 Message Tools:*\n"
+        "/rf <link> - Delete specific message\n"
+        "/forward - Forward message range (with word replacement)\n"
+        "/clone - Interactive channel cloning\n"
+        "/stop <task_id> - Stop forwarding/cloning task\n"
+        "/tasks - List active forwarding tasks\n\n"
+        "*✨ Permanent Reactions:*\n"
+        "/reactions - View current configured reactions\n"
+        "/setreactions <emojis> - Set permanent reactions\n"
+        "/applyreactions - Sync reactions across all channels\n"
+        "/setreactions_here <emojis> - Set reactions for current channel\n\n"
+        "*⚙️ Utility:*\n"
+        "/member_update - Manual member count update\n\n"
+        "*💡 Channel Usage Tips:*\n"
+        "• Bot must be *admin* in the channel to receive commands\n"
+        "• Use /pending directly in channel to approve requests\n"
+        "• All commands reply inside the channel itself\n\n"
+        "*🔒 Note:* All commands are admin-only"
+    )
+    await update.effective_message.reply_text(help_text, parse_mode='Markdown')
 
 async def list_channels(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Show registered channels with pagination"""
@@ -153,7 +201,7 @@ async def list_channels(update: Update, context: ContextTypes.DEFAULT_TYPE):
     channels = bot_instance.db.get_registered_channels()
     
     if not channels:
-        await update.message.reply_text("❌ No channels registered yet.")
+        await update.effective_message.reply_text("❌ No channels registered yet.")
         return
     
     # Store channels in context for pagination
@@ -171,7 +219,7 @@ async def send_channel_page(update: Update, context: ContextTypes.DEFAULT_TYPE, 
         if is_callback:
             await context.bot.answer_callback_query(update.callback_query.id, "❌ No channels available.")
         else:
-            await update.message.reply_text("❌ No channels available.")
+            await update.effective_message.reply_text("❌ No channels available.")
         return
     
     # Calculate pagination
@@ -242,7 +290,7 @@ async def send_channel_page(update: Update, context: ContextTypes.DEFAULT_TYPE, 
             await context.bot.answer_callback_query(update.callback_query.id, "❌ Error updating page.")
     else:
         # Send new message for command
-        await update.message.reply_text(message, reply_markup=reply_markup)
+        await update.effective_message.reply_text(message, reply_markup=reply_markup)
 
 async def handle_page_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Handle pagination callback queries"""
@@ -270,6 +318,23 @@ async def handle_bot_added_to_channel(update: Update, context: ContextTypes.DEFA
     bot_instance = context.bot_data['bot_instance']
     await bot_instance.registration.handle_bot_added_to_channel(update, context)
 
+async def handle_user_join(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Handle when a user joins any registered channel"""
+    bot_instance = context.bot_data['bot_instance']
+    await bot_instance.registration.handle_user_join(update, context)
+
+async def handle_new_chat_members(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Handle new members joining groups via service message"""
+    bot_instance = context.bot_data.get('bot_instance')
+    if bot_instance:
+        await bot_instance.registration.handle_new_chat_members_message(update, context)
+
+async def handle_message_blacklist(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Handle message in group to ban if user is blacklisted"""
+    bot_instance = context.bot_data.get('bot_instance')
+    if bot_instance:
+        await bot_instance.registration.handle_message_blacklist_check(update, context)
+
 # NEW: Admin management commands
 async def newadmin_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Add user as admin to all registered channels"""
@@ -279,7 +344,7 @@ async def newadmin_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     
     # Check if user ID is provided
     if not context.args:
-        await update.message.reply_text(
+        await update.effective_message.reply_text(
             "❌ Usage: /newadmin <user_id>\n\n"
             "Example: /newadmin 123456789"
         )
@@ -298,10 +363,10 @@ async def newadmin_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await bot_instance.admin_manager.add_admin_to_channels(update, context, target_user_id)
         
     except ValueError:
-        await update.message.reply_text("❌ Invalid user ID. Please provide a valid numeric user ID.")
+        await update.effective_message.reply_text("❌ Invalid user ID. Please provide a valid numeric user ID.")
     except Exception as e:
         logger.error(f"Error in newadmin_command: {e}")
-        await update.message.reply_text("❌ Error processing command.")
+        await update.effective_message.reply_text("❌ Error processing command.")
 
 async def removeadmin_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Remove user as admin from all registered channels"""
@@ -311,7 +376,7 @@ async def removeadmin_command(update: Update, context: ContextTypes.DEFAULT_TYPE
     
     # Check if user ID is provided
     if not context.args:
-        await update.message.reply_text(
+        await update.effective_message.reply_text(
             "❌ Usage: /removeadmin <user_id>\n\n"
             "Example: /removeadmin 123456789"
         )
@@ -330,10 +395,58 @@ async def removeadmin_command(update: Update, context: ContextTypes.DEFAULT_TYPE
         await bot_instance.admin_manager.remove_admin_from_channels(update, context, target_user_id)
         
     except ValueError:
-        await update.message.reply_text("❌ Invalid user ID. Please provide a valid numeric user ID.")
+        await update.effective_message.reply_text("❌ Invalid user ID. Please provide a valid numeric user ID.")
     except Exception as e:
         logger.error(f"Error in removeadmin_command: {e}")
-        await update.message.reply_text("❌ Error processing command.")
+        await update.effective_message.reply_text("❌ Error processing command.")
+
+async def addbotadmin_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Add user as a dynamic bot admin"""
+    if not is_admin(update.effective_user.id):
+        await admin_only(update, context)
+        return
+    
+    if not context.args:
+        await update.effective_message.reply_text("❌ Usage: /addbotadmin <user_id>")
+        return
+        
+    try:
+        target_user_id = int(context.args[0])
+        bot_instance = context.bot_data['bot_instance']
+        
+        if bot_instance.db.add_bot_admin(target_user_id):
+            DYNAMIC_ADMIN_IDS.add(target_user_id)
+            await update.effective_message.reply_text(f"✅ User {target_user_id} is now a bot admin and can use bot commands.")
+        else:
+            await update.effective_message.reply_text("❌ Failed to add bot admin.")
+    except ValueError:
+        await update.effective_message.reply_text("❌ Invalid user ID.")
+
+async def delbotadmin_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Remove user from dynamic bot admins"""
+    if not is_admin(update.effective_user.id):
+        await admin_only(update, context)
+        return
+    
+    if not context.args:
+        await update.effective_message.reply_text("❌ Usage: /delbotadmin <user_id>")
+        return
+        
+    try:
+        target_user_id = int(context.args[0])
+        bot_instance = context.bot_data['bot_instance']
+        
+        if target_user_id in ADMIN_IDS:
+            await update.effective_message.reply_text("❌ Cannot remove a static admin defined in config.")
+            return
+            
+        if bot_instance.db.remove_bot_admin(target_user_id):
+            DYNAMIC_ADMIN_IDS.discard(target_user_id)
+            await update.effective_message.reply_text(f"✅ User {target_user_id} removed from bot admins.")
+        else:
+            await update.effective_message.reply_text("❌ Failed to remove bot admin or user not found.")
+    except ValueError:
+        await update.effective_message.reply_text("❌ Invalid user ID.")
 
 # Protected link command
 async def protected_link_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -381,6 +494,47 @@ async def protected_unban_command(update: Update, context: ContextTypes.DEFAULT_
     
     await unban_command(update, context)
 
+async def protected_blacklist_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Protected blacklist command"""
+    if not is_admin(update.effective_user.id):
+        await admin_only(update, context)
+        return
+    
+    bot_instance = context.bot_data['bot_instance']
+    user_args = " ".join(context.args) if context.args else ""
+    await bot_instance.activity_logger.log_command_usage(
+        context, "blacklist", update.effective_user.id, update.effective_user.username, user_args
+    )
+    
+    await blacklist_command(update, context)
+
+async def protected_unblacklist_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Protected unblacklist command"""
+    if not is_admin(update.effective_user.id):
+        await admin_only(update, context)
+        return
+    
+    bot_instance = context.bot_data['bot_instance']
+    user_args = " ".join(context.args) if context.args else ""
+    await bot_instance.activity_logger.log_command_usage(
+        context, "unblacklist", update.effective_user.id, update.effective_user.username, user_args
+    )
+    
+    await unblacklist_command(update, context)
+
+async def protected_syncbans_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Protected syncbans command"""
+    if not is_admin(update.effective_user.id):
+        await admin_only(update, context)
+        return
+    
+    bot_instance = context.bot_data['bot_instance']
+    await bot_instance.activity_logger.log_command_usage(
+        context, "syncbans", update.effective_user.id, update.effective_user.username
+    )
+    
+    await syncbans_command(update, context)
+
 async def protected_broadcast_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Protected broadcast command"""
     if not is_admin(update.effective_user.id):
@@ -394,6 +548,35 @@ async def protected_broadcast_command(update: Update, context: ContextTypes.DEFA
     )
     
     await broadcast_command(update, context)
+
+async def protected_batch_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Protected batch broadcast command"""
+    if not is_admin(update.effective_user.id):
+        await admin_only(update, context)
+        return
+    
+    # Log command usage
+    bot_instance = context.bot_data['bot_instance']
+    user_args = " ".join(context.args) if context.args else ""
+    await bot_instance.activity_logger.log_command_usage(
+        context, "batch", update.effective_user.id, update.effective_user.username, user_args
+    )
+    
+    await batch_command(update, context)
+
+async def handle_batch_collect_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Intercept messages when batch broadcast mode is active in private chat"""
+    if not update.message:
+        return
+    if context.user_data.get('batch_broadcast', {}).get('active'):
+        bot_instance = context.bot_data.get('bot_instance')
+        if bot_instance:
+            if not hasattr(bot_instance, 'ban_manager'):
+                from ban import UserBanManager
+                bot_instance.ban_manager = UserBanManager(bot_instance.db)
+            collected = await bot_instance.ban_manager.collect_batch_message(update, context)
+            if collected:
+                raise ApplicationHandlerStop
 
 async def protected_delete_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Protected delete command"""
@@ -467,12 +650,12 @@ async def manual_update_command(update: Update, context: ContextTypes.DEFAULT_TY
     )
     
     try:
-        await update.message.reply_text("🔄 Starting manual member count update...")
+        await update.effective_message.reply_text("🔄 Starting manual member count update...")
         await bot_instance.growth_analyzer.update_all_channel_member_counts(context)
-        await update.message.reply_text("✅ Manual member count update completed!")
+        await update.effective_message.reply_text("✅ Manual member count update completed!")
     except Exception as e:
         logger.error(f"Manual update error: {e}")
-        await update.message.reply_text("❌ Error during manual update.")
+        await update.effective_message.reply_text("❌ Error during manual update.")
 
 async def update_channel_list_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Update channel list - remove channels where bot is not admin"""
@@ -565,6 +748,543 @@ async def protected_tasks_command(update: Update, context: ContextTypes.DEFAULT_
     
     await tasks_command(update, context)
 
+# ─── Auto Approve Join Requests ───────────────────────────────────
+async def auto_approve_join_request(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Automatically approve join requests for channels where bot is admin, but decline & ban blacklisted users"""
+    join_request = update.chat_join_request
+    if not join_request:
+        return
+
+    try:
+        user = join_request.from_user
+        chat = join_request.chat
+        bot_instance = context.bot_data.get('bot_instance')
+
+        # Check if user is blacklisted/banned
+        if bot_instance and bot_instance.db.is_user_banned(user.id):
+            logger.info(f"🚫 Blacklisted user {user.id} tried to join {chat.id} via join request. Declining and banning.")
+            try:
+                await join_request.decline()
+            except Exception as decline_err:
+                logger.warning(f"Could not decline join request: {decline_err}")
+            
+            try:
+                await context.bot.ban_chat_member(chat_id=chat.id, user_id=user.id)
+            except Exception as ban_err:
+                logger.error(f"Failed to ban blacklisted user {user.id} in {chat.id}: {ban_err}")
+
+            # Log to activity log channel
+            if bot_instance and hasattr(bot_instance, 'activity_logger') and bot_instance.activity_logger.enabled:
+                try:
+                    user_name = html.escape(user.first_name or "Unknown")
+                    chat_title = html.escape(chat.title or "Unknown")
+                    log_text = (
+                        f"🚫 <b>Auto-Declined & Banned Blacklisted User (Join Request)</b>\n\n"
+                        f"👤 User: {user_name} (<code>{user.id}</code>)\n"
+                        f"📢 Channel: {chat_title} (<code>{chat.id}</code>)\n"
+                        f"ℹ️ Reason: User is on global blacklist"
+                    )
+                    await context.bot.send_message(
+                        chat_id=bot_instance.activity_logger.log_channel_id,
+                        text=log_text,
+                        parse_mode='HTML'
+                    )
+                except Exception as log_err:
+                    logger.warning(f"⚠️ Could not log join-request rejection: {log_err}")
+            return
+
+        # Approve the join request
+        await join_request.approve()
+
+        logger.info(
+            f"✅ Auto-approved join request: {user.first_name} (ID: {user.id}) "
+            f"→ {chat.title} (ID: {chat.id})"
+        )
+
+        # Log to activity log channel
+        if bot_instance and bot_instance.activity_logger.enabled:
+            try:
+                user_name = html.escape(user.first_name or "Unknown")
+                chat_title = html.escape(chat.title or "Unknown")
+                log_text = (
+                    f"✅ <b>Auto-Approved Join Request</b>\n\n"
+                    f"👤 User: {user_name} (<code>{user.id}</code>)\n"
+                    f"📢 Channel: {chat_title} (<code>{chat.id}</code>)"
+                )
+                await context.bot.send_message(
+                    chat_id=bot_instance.activity_logger.log_channel_id,
+                    text=log_text,
+                    parse_mode='HTML'
+                )
+            except Exception as log_err:
+                logger.warning(f"⚠️ Could not log join-request approval: {log_err}")
+
+    except Exception as e:
+        logger.error(
+            f"❌ Failed to process join request for user {join_request.from_user.id} "
+            f"in chat {join_request.chat.id}: {e}"
+        )
+
+# ─── Session & Pending Request Commands ───────────────────────────
+LOGIN_PHONE, LOGIN_OTP, LOGIN_PASSWORD = range(1, 4)
+
+async def login_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Start Pyrogram interactive login"""
+    if not is_admin(update.effective_user.id):
+        await admin_only(update, context)
+        return ConversationHandler.END
+
+    bot_instance = context.bot_data['bot_instance']
+    existing = bot_instance.session_manager.get_session_string()
+    if existing:
+        keyboard = InlineKeyboardMarkup([
+            [InlineKeyboardButton("🚪 Logout", callback_data="logout_session")]
+        ])
+        await update.effective_message.reply_text(
+            "✅ *Session already exists!*\n\n"
+            "Use /pending to approve pending requests.\n"
+            "Tap below to remove session and login again.",
+            parse_mode='Markdown',
+            reply_markup=keyboard
+        )
+        return ConversationHandler.END
+
+    await update.effective_message.reply_text(
+        "📱 **Session Login**\n\n"
+        "Please send your phone number with country code (e.g. +919876543210).\n"
+        "Send /cancel to abort the login process.",
+        parse_mode='Markdown'
+    )
+    return LOGIN_PHONE
+
+async def login_phone(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    phone = update.effective_message.text.strip()
+    bot_instance = context.bot_data['bot_instance']
+    
+    await update.effective_message.reply_text(f"📤 Sending OTP to {phone}...")
+    success, msg = await bot_instance.session_manager.start_login(update.effective_user.id, phone)
+    
+    if success:
+        await update.effective_message.reply_text(
+            "✅ OTP sent to your Telegram app!\n\n"
+            "Please enter the OTP. If it contains spaces or dashes, just send the numbers.\n"
+            "Send /cancel to abort."
+        )
+        return LOGIN_OTP
+    else:
+        await update.effective_message.reply_text(f"❌ Failed to send OTP: {msg}\n\nOperation cancelled.")
+        return ConversationHandler.END
+
+async def login_otp(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    otp_code = update.effective_message.text.strip().replace(" ", "").replace("-", "")
+    bot_instance = context.bot_data['bot_instance']
+    
+    await update.effective_message.reply_text("🔄 Verifying OTP...")
+    
+    try:
+        await update.effective_message.delete()
+    except:
+        pass
+        
+    context.user_data['login_otp'] = otp_code
+    success, msg = await bot_instance.session_manager.complete_login(update.effective_user.id, otp_code)
+    
+    if success:
+        keyboard = InlineKeyboardMarkup([
+            [InlineKeyboardButton("✅ Approve Pending", callback_data="approve_all_pending"),
+             InlineKeyboardButton("🚪 Logout", callback_data="logout_session")]
+        ])
+        await update.effective_message.reply_text(
+            "✅ *Session Created Successfully!*\n\nUse /pending to approve requests.",
+            parse_mode='Markdown',
+            reply_markup=keyboard
+        )
+        return ConversationHandler.END
+    elif msg == "2FA_REQUIRED":
+        await update.effective_message.reply_text(
+            "🔐 **2FA Password Required**\n\n"
+            "Your account has 2-step verification enabled.\n"
+            "Please enter your 2FA password.\n"
+            "Send /cancel to abort.",
+            parse_mode='Markdown'
+        )
+        return LOGIN_PASSWORD
+    else:
+        if msg == "OTP_EXPIRED":
+            await update.effective_message.reply_text(
+                "⏰ *OTP Expired!*\n\n"
+                "Telegram OTP codes expire in ~2 minutes.\n"
+                "Please run /login again to get a fresh code.",
+                parse_mode='Markdown'
+            )
+        elif msg == "OTP_INVALID":
+            await update.effective_message.reply_text(
+                "❌ *Wrong OTP!*\n\n"
+                "The code you entered is incorrect.\n"
+                "Please run /login again to try again.",
+                parse_mode='Markdown'
+            )
+        else:
+            await update.effective_message.reply_text(f"❌ Login failed: {msg}\n\nOperation cancelled.")
+        return ConversationHandler.END
+
+async def login_password(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    password = update.effective_message.text.strip()
+    otp_code = context.user_data.get('login_otp')
+    bot_instance = context.bot_data['bot_instance']
+    
+    await update.effective_message.reply_text("🔄 Verifying Password...")
+    
+    try:
+        await update.effective_message.delete()
+    except:
+        pass
+        
+    success, msg = await bot_instance.session_manager.complete_login(update.effective_user.id, otp_code, password)
+    
+    if success:
+        keyboard = InlineKeyboardMarkup([
+            [InlineKeyboardButton("✅ Approve Pending", callback_data="approve_all_pending"),
+             InlineKeyboardButton("🚪 Logout", callback_data="logout_session")]
+        ])
+        await update.effective_message.reply_text(
+            "✅ *Session Created Successfully!*\n\nUse /pending to approve requests.",
+            parse_mode='Markdown',
+            reply_markup=keyboard
+        )
+    else:
+        await update.effective_message.reply_text(f"❌ Login failed: {msg}")
+        
+    return ConversationHandler.END
+
+async def login_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await update.effective_message.reply_text("🚫 Login process cancelled.")
+    return ConversationHandler.END
+
+async def pending_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Approve pending join requests — /pending [channel_id]"""
+    if not is_admin(update.effective_user.id):
+        await admin_only(update, context)
+        return
+
+    bot_instance = context.bot_data['bot_instance']
+
+    # Check if session exists
+    if not bot_instance.session_manager.get_session_string():
+        await update.effective_message.reply_text(
+            "❌ No user session found!\n\n"
+            "First login with: `/login`",
+            parse_mode='Markdown'
+        )
+        return
+
+    target_id = None
+    if context.args:
+        target_id = context.args[0]
+    elif update.effective_chat.type in ['channel', 'group', 'supergroup']:
+        target_id = str(update.effective_chat.id)
+
+    if target_id:
+        # Approve for specific channel
+        await update.effective_message.reply_text(f"🔄 Approving pending requests for channel {target_id}...")
+        result = await bot_instance.session_manager.approve_pending_requests(target_id)
+        if result['success']:
+            await update.effective_message.reply_text(
+                f"✅ **Pending Requests Approved!**\n\n"
+                f"📊 Total found: {result.get('total', 0)}\n"
+                f"✅ Approved: {result['approved']}\n"
+                f"❌ Failed: {result['failed']}",
+                parse_mode='Markdown'
+            )
+        else:
+            await update.effective_message.reply_text(f"❌ Error: {result.get('error', 'Unknown error')}")
+    else:
+        # Approve for ALL channels
+        await update.effective_message.reply_text("🔄 Approving pending requests for **ALL** channels...\nThis may take a while.", parse_mode='Markdown')
+        result = await bot_instance.session_manager.approve_all_channels_pending()
+        if result['success']:
+            msg = f"✅ **All Channels — Pending Requests Done!**\n\n"
+            msg += f"📊 Total Approved: {result['total_approved']}\n"
+            msg += f"❌ Total Failed: {result['total_failed']}\n\n"
+            for ch_id, ch_result in result.get('channels', {}).items():
+                name = ch_result.get('name', 'Unknown')
+                approved = ch_result.get('approved', 0)
+                total = ch_result.get('total', 0)
+                if total > 0:
+                    msg += f"• {name}: {approved}/{total} approved\n"
+            await update.effective_message.reply_text(msg, parse_mode='Markdown')
+        else:
+            await update.effective_message.reply_text(f"❌ Error: {result.get('error', 'Unknown error')}")
+
+async def logout_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Remove saved Pyrogram session — /logout"""
+    if not is_admin(update.effective_user.id):
+        await admin_only(update, context)
+        return
+
+    bot_instance = context.bot_data['bot_instance']
+
+    if not bot_instance.session_manager.get_session_string():
+        await update.effective_message.reply_text("ℹ️ No session found. Nothing to remove.")
+        return
+
+    bot_instance.session_manager.delete_session()
+    await update.effective_message.reply_text(
+        "✅ Session removed successfully!\n\n"
+        "Use `/login` to login again.",
+        parse_mode='Markdown'
+    )
+
+async def session_callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Handle inline button callbacks for logout and approve_all_pending"""
+    query = update.callback_query
+    await query.answer()
+
+    if not is_admin(query.from_user.id):
+        await query.answer("❌ You don't have permission!", show_alert=True)
+        return
+
+    bot_instance = context.bot_data['bot_instance']
+
+    if query.data == "logout_session":
+        if bot_instance.session_manager.get_session_string():
+            bot_instance.session_manager.delete_session()
+            await query.edit_message_text(
+                "🚪 *Logged out successfully!*\n\nSession removed.\nUse /login to login again.",
+                parse_mode='Markdown'
+            )
+        else:
+            await query.edit_message_text("ℹ️ No session found. Nothing to remove.")
+
+    elif query.data == "approve_all_pending":
+        await query.edit_message_text("🔄 Approving pending requests for *ALL* channels...\nThis may take a while.", parse_mode='Markdown')
+        result = await bot_instance.session_manager.approve_all_channels_pending()
+        if result['success']:
+            msg = f"✅ *All Channels — Pending Requests Done!*\n\n"
+            msg += f"📊 Total Approved: {result['total_approved']}\n"
+            msg += f"❌ Total Failed: {result['total_failed']}\n\n"
+            for ch_id, ch_result in result.get('channels', {}).items():
+                name = ch_result.get('name', 'Unknown')
+                approved = ch_result.get('approved', 0)
+                total = ch_result.get('total', 0)
+                if total > 0:
+                    msg += f"• {name}: {approved}/{total} approved\n"
+            keyboard = InlineKeyboardMarkup([
+                [InlineKeyboardButton("🚪 Logout", callback_data="logout_session")]
+            ])
+            await query.edit_message_text(msg, parse_mode='Markdown', reply_markup=keyboard)
+        else:
+            await query.edit_message_text(f"❌ Error: {result.get('error', 'Unknown error')}")
+
+# ==================== Reaction Management Commands ====================
+async def reactions_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Show currently configured permanent allowed reactions"""
+    if not is_admin(update.effective_user.id):
+        await admin_only(update, context)
+        return
+
+    bot_instance = context.bot_data['bot_instance']
+    current_reactions = bot_instance.reaction_manager.get_configured_reactions()
+    reaction_str = " ".join(current_reactions) if current_reactions else "None"
+
+    keyboard = [
+        [InlineKeyboardButton("🔄 Apply to All Channels Now", callback_data="reaction_apply_all")]
+    ]
+    reply_markup = InlineKeyboardMarkup(keyboard)
+
+    msg = (
+        "✨ **Permanent Channel Reactions**\n\n"
+        f"**Currently Allowed Reactions:**\n`{reaction_str}` ({len(current_reactions)} reactions)\n\n"
+        "💡 **How it works:**\n"
+        "• Whenever the bot is added to a new channel as Admin, these reactions are **permanently set** automatically.\n"
+        "• Channel members will only be able to react with these allowed emojis.\n\n"
+        "📝 **Available Commands:**\n"
+        "• `/setreactions 👍 ❤️ 🔥 🎉 🥰 👏` - Change default reactions (1 to 20 emojis)\n"
+        "• `/applyreactions` - Sync reactions across all registered channels\n"
+        "• `/setreactions_here 👍 ❤️ 🔥` - Set custom reactions for current channel"
+    )
+    await update.effective_message.reply_text(msg, parse_mode='Markdown', reply_markup=reply_markup)
+
+async def setreactions_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Set default permanent allowed reactions for channels"""
+    if not is_admin(update.effective_user.id):
+        await admin_only(update, context)
+        return
+
+    bot_instance = context.bot_data['bot_instance']
+    args_text = " ".join(context.args) if context.args else ""
+
+    if not args_text:
+        await update.effective_message.reply_text(
+            "❌ **Usage:** `/setreactions <emoji1> <emoji2> ...`\n\n"
+            "**Example:**\n"
+            "`/setreactions 👍 ❤️ 🔥 🎉 🥰 👏`\n\n"
+            "Aap 1 se 20 emojis tak set kar sakte ho jo permanent rahenge.",
+            parse_mode='Markdown'
+        )
+        return
+
+    emojis = bot_instance.reaction_manager.parse_emojis(args_text)
+    if not emojis:
+        await update.effective_message.reply_text("❌ No valid emojis found. Please provide valid emojis.")
+        return
+
+    if len(emojis) > 20:
+        await update.effective_message.reply_text("⚠️ Telegram allows a maximum of 20 reactions per chat. Please specify up to 20 emojis.")
+        return
+
+    success = bot_instance.reaction_manager.set_configured_reactions(emojis)
+    if not success:
+        await update.effective_message.reply_text("❌ Failed to save reactions to database.")
+        return
+
+    reaction_str = " ".join(emojis)
+    keyboard = [
+        [InlineKeyboardButton("🔄 Apply to All Channels Now", callback_data="reaction_apply_all")]
+    ]
+    reply_markup = InlineKeyboardMarkup(keyboard)
+
+    await update.effective_message.reply_text(
+        f"✅ **Permanent Reactions Updated!**\n\n"
+        f"**New Allowed Reactions ({len(emojis)}):**\n`{reaction_str}`\n\n"
+        "📌 *Abse jab bhi bot kisi naye channel me add hoga, ye reactions automatically permanent set ho jayengi.*\n\n"
+        "Agar purane sabhi channels me bhi abhi update karna hai, toh neeche diye button par click karein ya `/applyreactions` run karein.",
+        parse_mode='Markdown',
+        reply_markup=reply_markup
+    )
+
+async def applyreactions_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Apply configured reactions to all registered channels"""
+    if not is_admin(update.effective_user.id):
+        await admin_only(update, context)
+        return
+
+    bot_instance = context.bot_data['bot_instance']
+    status_msg = await update.effective_message.reply_text("⏳ Syncing permanent reactions across all registered channels, please wait...")
+
+    res = await bot_instance.reaction_manager.apply_to_all_channels(context.bot)
+    reactions_str = " ".join(res['reactions'])
+
+    report = (
+        "📊 **Reaction Sync Report**\n\n"
+        f"**Reactions Applied:** `{reactions_str}`\n"
+        f"**Total Channels:** {res['total']}\n"
+        f"✅ **Successfully Updated:** {res['success']}\n"
+        f"❌ **Failed:** {res['failed']}\n"
+    )
+
+    if res['failed_details']:
+        report += "\n⚠️ **Failed Channels (Bot needs 'Change Channel Info' right):**\n"
+        for detail in res['failed_details'][:10]:
+            report += f"{detail}\n"
+        if len(res['failed_details']) > 10:
+            report += f"...and {len(res['failed_details']) - 10} more\n"
+
+    await status_msg.edit_text(report, parse_mode='Markdown')
+
+async def setreactions_here_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Set reactions specifically for the current chat/channel"""
+    if not is_admin(update.effective_user.id):
+        await admin_only(update, context)
+        return
+
+    chat = update.effective_chat
+    if chat.type == 'private':
+        await update.effective_message.reply_text("❌ Yeh command channel ya group ke andar run karein.")
+        return
+
+    bot_instance = context.bot_data['bot_instance']
+    args_text = " ".join(context.args) if context.args else ""
+
+    if not args_text:
+        await update.effective_message.reply_text(
+            "❌ **Usage:** `/setreactions_here <emoji1> <emoji2> ...`\n"
+            "Example: `/setreactions_here 👍 ❤️ 🔥`",
+            parse_mode='Markdown'
+        )
+        return
+
+    emojis = bot_instance.reaction_manager.parse_emojis(args_text)
+    if not emojis:
+        await update.effective_message.reply_text("❌ No valid emojis found.")
+        return
+
+    if len(emojis) > 20:
+        await update.effective_message.reply_text("⚠️ Telegram allows a maximum of 20 reactions per chat. Please specify up to 20 emojis.")
+        return
+
+    ok, msg = await bot_instance.reaction_manager.apply_to_channel(context.bot, chat.id, emojis)
+    if ok:
+        await update.effective_message.reply_text(
+            f"✅ **Reactions permanently set for this chat:**\n`{' '.join(emojis)}`",
+            parse_mode='Markdown'
+        )
+    else:
+        await update.effective_message.reply_text(f"❌ Failed: {msg}")
+
+async def reaction_callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Handle reaction inline button callbacks"""
+    query = update.callback_query
+    await query.answer()
+
+    if not is_admin(query.from_user.id):
+        await query.answer("❌ You don't have permission!", show_alert=True)
+        return
+
+    if query.data == "reaction_apply_all":
+        bot_instance = context.bot_data['bot_instance']
+        await query.edit_message_text("⏳ Syncing permanent reactions across all registered channels, please wait...")
+        res = await bot_instance.reaction_manager.apply_to_all_channels(context.bot)
+        reactions_str = " ".join(res['reactions'])
+
+        report = (
+            "📊 **Reaction Sync Report**\n\n"
+            f"**Reactions Applied:** `{reactions_str}`\n"
+            f"**Total Channels:** {res['total']}\n"
+            f"✅ **Successfully Updated:** {res['success']}\n"
+            f"❌ **Failed:** {res['failed']}\n"
+        )
+        if res['failed_details']:
+            report += "\n⚠️ **Failed Channels:**\n"
+            for detail in res['failed_details'][:10]:
+                report += f"{detail}\n"
+            if len(res['failed_details']) > 10:
+                report += f"...and {len(res['failed_details']) - 10} more\n"
+
+        await query.edit_message_text(report, parse_mode='Markdown')
+
+async def set_bot_commands(application: Application):
+    """Register commands for the Telegram Menu button popup"""
+    try:
+        commands = [
+            BotCommand("start", "Start bot & check status"),
+            BotCommand("help", "Full command help guide"),
+            BotCommand("reactions", "View allowed permanent reactions"),
+            BotCommand("setreactions", "Set permanent channel reactions"),
+            BotCommand("applyreactions", "Sync reactions across channels"),
+            BotCommand("list", "View all registered channels"),
+            BotCommand("link", "Generate channel invite links"),
+            BotCommand("broadcast", "Broadcast message (-pin)"),
+            BotCommand("batch", "Multi-message batch broadcast"),
+            BotCommand("forward", "Forward message range"),
+            BotCommand("clone", "Interactive channel clone"),
+            BotCommand("ban", "Ban user from all channels"),
+            BotCommand("unban", "Unban user from all channels"),
+            BotCommand("syncbans", "Sync bans across all channels"),
+            BotCommand("growth", "Growth analysis"),
+            BotCommand("top", "Top performing channels"),
+            BotCommand("stats", "Detailed statistics"),
+            BotCommand("pending", "Approve join requests"),
+            BotCommand("login", "Login user session for requests"),
+            BotCommand("rf", "Delete specific message"),
+            BotCommand("stop", "Stop active forwarding/cloning"),
+            BotCommand("tasks", "List active forwarding tasks"),
+        ]
+        await application.bot.set_my_commands(commands)
+        logger.info("✅ Telegram Menu button commands registered successfully")
+    except Exception as e:
+        logger.error(f"❌ Error registering Telegram Menu commands: {e}")
+
 def main():
     """Start the bot"""
     max_retries = 3
@@ -581,8 +1301,8 @@ def main():
             flask_thread.start()
             logger.info("✅ Flask server started on port 8000")
             
-            # Create application
-            application = Application.builder().token(BOT_TOKEN).build()
+            # Create application with Menu commands post_init
+            application = Application.builder().token(BOT_TOKEN).post_init(set_bot_commands).build()
             
             # Initialize bot instance and store in bot_data
             bot_instance = ChannelRegistrationBot()
@@ -609,6 +1329,10 @@ def main():
             else:
                 logger.warning("⚠️ Job queue not available - scheduled updates disabled")
             
+            # Add clone conversation handler (must be before regular command handlers)
+            clone_conv_handler = get_clone_conversation_handler(bot_instance.clone_manager)
+            application.add_handler(clone_conv_handler)
+
             # Add handlers with protected commands
             application.add_handler(CommandHandler("start", start))
             application.add_handler(CommandHandler("help", help_command))
@@ -616,6 +1340,8 @@ def main():
             application.add_handler(CommandHandler("link", protected_link_command))
             application.add_handler(CommandHandler("newadmin", newadmin_command))
             application.add_handler(CommandHandler("removeadmin", removeadmin_command))
+            application.add_handler(CommandHandler("addbotadmin", addbotadmin_command))
+            application.add_handler(CommandHandler("delbotadmin", delbotadmin_command))
             application.add_handler(CommandHandler("update", update_channel_list_command))
             application.add_handler(CommandHandler("growth", protected_growth_command))
             application.add_handler(CommandHandler("top", protected_top_command))
@@ -623,19 +1349,70 @@ def main():
             application.add_handler(CommandHandler("member_update", manual_update_command))
             application.add_handler(CommandHandler("ban", protected_ban_command))
             application.add_handler(CommandHandler("unban", protected_unban_command))
+            application.add_handler(CommandHandler("blacklist", protected_blacklist_command))
+            application.add_handler(CommandHandler("unblacklist", protected_unblacklist_command))
+            application.add_handler(CommandHandler("syncbans", protected_syncbans_command))
             application.add_handler(CommandHandler("broadcast", protected_broadcast_command))
+            application.add_handler(CommandHandler("batch", protected_batch_command))
             application.add_handler(CommandHandler("del", protected_delete_command))
             application.add_handler(CommandHandler("rf", protected_rf_command))
             application.add_handler(CommandHandler("confirm_rf", protected_confirm_rf_command))
             application.add_handler(CommandHandler("forward", protected_forward_command))  # Forward command
             application.add_handler(CommandHandler("stop", protected_stop_command))        # Stop command
             application.add_handler(CommandHandler("tasks", protected_tasks_command))      # Tasks command
+            application.add_handler(CommandHandler("fbroadcast", bot_instance.father_broadcast.fbroadcast))      # Father broadcast command
+
+            # Reaction management commands
+            application.add_handler(CommandHandler("reactions", reactions_command))
+            application.add_handler(CommandHandler("setreactions", setreactions_command))
+            application.add_handler(CommandHandler("applyreactions", applyreactions_command))
+            application.add_handler(CommandHandler("syncreactions", applyreactions_command))
+            application.add_handler(CommandHandler("setreactions_here", setreactions_here_command))
+
+            # Session & Pending request commands
+            login_conv_handler = ConversationHandler(
+                entry_points=[CommandHandler('login', login_start)],
+                states={
+                    LOGIN_PHONE: [MessageHandler(filters.TEXT & ~filters.COMMAND, login_phone)],
+                    LOGIN_OTP: [MessageHandler(filters.TEXT & ~filters.COMMAND, login_otp)],
+                    LOGIN_PASSWORD: [MessageHandler(filters.TEXT & ~filters.COMMAND, login_password)],
+                },
+                fallbacks=[CommandHandler('cancel', login_cancel)]
+            )
+            application.add_handler(login_conv_handler)
+            application.add_handler(CommandHandler("pending", pending_command))
+            application.add_handler(CommandHandler("logout", logout_command))
+            # Alias command for approving pending requests
+            async def approve_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+                """Alias for /pending command"""
+                return await pending_command(update, context)
+
+            application.add_handler(CommandHandler("approve", approve_command))
 
             # Add callback query handler for pagination
             application.add_handler(CallbackQueryHandler(handle_page_callback, pattern="^page_"))
+            # Add callback query handler for batch broadcast buttons
+            application.add_handler(CallbackQueryHandler(batch_callback_handler, pattern="^batch_"))
+            # Add callback query handler for session buttons (logout, approve_all_pending)
+            application.add_handler(CallbackQueryHandler(session_callback_handler, pattern="^(logout_session|approve_all_pending)$"))
+            # Add callback query handler for reaction sync
+            application.add_handler(CallbackQueryHandler(reaction_callback_handler, pattern="^reaction_apply_all$"))
+            
+            # Intercept messages for batch broadcast collection in private chat (group -1 to run first)
+            application.add_handler(MessageHandler(filters.ChatType.PRIVATE & ~filters.COMMAND, handle_batch_collect_message), group=-1)
             
             # Chat member handler
             application.add_handler(ChatMemberHandler(handle_bot_added_to_channel, ChatMemberHandler.MY_CHAT_MEMBER))
+            application.add_handler(ChatMemberHandler(handle_user_join, ChatMemberHandler.CHAT_MEMBER))
+            
+            # Service message handler for group joins
+            application.add_handler(MessageHandler(filters.StatusUpdate.NEW_CHAT_MEMBERS, handle_new_chat_members))
+            
+            # Auto ban blacklisted users who send messages in groups
+            application.add_handler(MessageHandler(filters.ChatType.GROUPS & ~filters.COMMAND, handle_message_blacklist), group=1)
+            
+            # Auto approve join requests
+            application.add_handler(ChatJoinRequestHandler(auto_approve_join_request))
             
             # Forward message handler
             application.add_handler(MessageHandler(filters.FORWARDED, handle_forwarded_message))
