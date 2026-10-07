@@ -250,20 +250,38 @@ Options:
 • /broadcast - Normal broadcast to all channels
 • /broadcast -pin - Broadcast and pin the message (auto-cleans pin alert)
 • /broadcast -pin -silent - Broadcast and pin silently without sound
+• /broadcast -del <time> - Broadcast & auto-delete after timer (e.g. -del 1h, -del 30m)
+• /broadcast -pin -del 2h - Broadcast, pin & auto-delete after 2 hours
 
 Example:
 1. Send your message in any chat
-2. Reply to that message with /broadcast or /broadcast -pin
-3. Message will be sent to all channels
+2. Reply to that message with /broadcast -del 1h
+3. Message will be sent to all channels and deleted automatically after 1 hour!
 
 Note: Supports all media types, buttons, animations, stickers, and text formatting.
 """)
                 return
 
-            # Parse pin flags
+            # Parse pin and auto-delete flags
             args = [arg.lower() for arg in (context.args or [])]
             should_pin = any(arg in ['-pin', 'pin', '--pin'] for arg in args)
             silent_pin = any(arg in ['-silent', 'silent', '--silent'] for arg in args)
+
+            # Auto-delete timer flag (-del <time> or -timer <time>)
+            from schedule_manager import parse_duration, format_duration
+            from datetime import timedelta
+            auto_delete_seconds = None
+            auto_delete_str = None
+            for i, arg in enumerate(args):
+                if arg in ['-del', '--del', '-timer', '--timer']:
+                    if i + 1 < len(args):
+                        auto_delete_str = args[i + 1]
+                        auto_delete_seconds = parse_duration(auto_delete_str)
+                        break
+                    elif '=' in arg:
+                        auto_delete_str = arg.split('=', 1)[1]
+                        auto_delete_seconds = parse_duration(auto_delete_str)
+                        break
 
             # Get the message to broadcast
             message_to_broadcast = update.message.reply_to_message
@@ -482,10 +500,15 @@ Note: Supports all media types, buttons, animations, stickers, and text formatti
                         'reason': f'Unexpected error: {str(e)[:50]}'
                     }
 
+            # Calculate delete_at if auto_delete_seconds is set
+            delete_at = (datetime.now() + timedelta(seconds=auto_delete_seconds)) if auto_delete_seconds else None
+
             # ✅ Save broadcast results to MongoDB (persists across bot restarts)
-            self.db.save_broadcast(broadcast_id, broadcast_results, original_message_id)
+            self.db.save_broadcast(broadcast_id, broadcast_results, original_message_id, delete_at=delete_at)
 
             pin_info = "\n📌 Pinned: Yes (Service notification auto-deleted)" if should_pin else ""
+            auto_del_info = f"\n🗑️ Auto-Delete: Set for {format_duration(auto_delete_seconds)} (will delete at {delete_at.strftime('%I:%M %p')})" if auto_delete_seconds else ""
+            
             # Prepare final result message
             result_message = f"""
 📢 Broadcast Completed
@@ -493,11 +516,11 @@ Note: Supports all media types, buttons, animations, stickers, and text formatti
 📊 Results:
 • Total Channels: {len(channels)}
 • ✅ Successful: {successful_broadcasts}
-• ❌ Failed: {failed_broadcasts}{pin_info}
+• ❌ Failed: {failed_broadcasts}{pin_info}{auto_del_info}
 
 💾 Broadcast ID: `{broadcast_id}`
 
-To delete this broadcast from all channels, use:
+To delete this broadcast from all channels manually, use:
 • `/del {broadcast_id}` - Using broadcast ID
 • Or reply to the original message with `/del`
 """
@@ -576,52 +599,21 @@ To get broadcast ID, check the broadcast completion message.
 """)
                 return
             
-            # ✅ Fetch from MongoDB
-            broadcast_results = self.db.get_broadcast(broadcast_id)
-            if broadcast_results is None:
-                await update.message.reply_text("❌ Broadcast ID not found or already deleted.")
-                return
             status_message = await update.message.reply_text("🔄 Starting deletion...")
 
-            successful_deletes = 0
-            failed_deletes = 0
-            total_target_messages = 0
+            from schedule_manager import perform_broadcast_delete
+            ok, msg, successful_deletes, failed_deletes = await perform_broadcast_delete(
+                bot=context.bot,
+                db=self.db,
+                broadcast_id=broadcast_id,
+                status_message=status_message
+            )
 
-            # Calculate total target messages across all channels
-            for channel_id, channel_data in broadcast_results.items():
-                if channel_data.get('status') == 'success':
-                    msg_ids = channel_data.get('message_ids') or ([channel_data.get('message_id')] if channel_data.get('message_id') else [])
-                    total_target_messages += len(msg_ids)
+            if not ok:
+                await status_message.edit_text(f"❌ {msg}")
+                return
 
-            for channel_id, channel_data in broadcast_results.items():
-                if channel_data.get('status') == 'success':
-                    msg_ids = channel_data.get('message_ids') or ([channel_data.get('message_id')] if channel_data.get('message_id') else [])
-                    for mid in msg_ids:
-                        try:
-                            await context.bot.delete_message(
-                                chat_id=channel_id,
-                                message_id=mid
-                            )
-                            successful_deletes += 1
-                        except Exception as e:
-                            failed_deletes += 1
-                            logger.error(f"Delete error in {channel_id} (msg {mid}): {e}")
-
-                        # Update status periodically
-                        if (successful_deletes + failed_deletes) % 5 == 0:
-                            await status_message.edit_text(
-                                f"🔄 Deleting...\n"
-                                f"✅ Successful: {successful_deletes}\n"
-                                f"❌ Failed: {failed_deletes}\n"
-                                f"📊 Progress: {successful_deletes + failed_deletes}/{total_target_messages}"
-                            )
-
-                        # Small delay to avoid rate limits
-                        await asyncio.sleep(0.15)
-
-            # ✅ Delete from MongoDB
-            self.db.delete_broadcast(broadcast_id)
-
+            total_target_messages = successful_deletes + failed_deletes
             result_message = f"""
 🗑️ Deletion Completed
 

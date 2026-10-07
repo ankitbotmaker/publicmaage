@@ -17,6 +17,7 @@ from father_broadcast import FatherBroadcastManager
 from clone import CloneManager, get_clone_conversation_handler
 from session_manager import SessionManager
 from reaction_manager import ReactionManager
+from schedule_manager import ScheduleManager
 from flask import Flask
 from threading import Thread
 import time
@@ -73,7 +74,8 @@ class ChannelRegistrationBot:
         except Exception as e:
             logger.error(f"Error loading dynamic bot admins: {e}")
             
-        self.reaction_manager = ReactionManager(self.db)
+        self.session_manager = SessionManager(self.db)  # Pyrogram session for pending requests & reactions
+        self.reaction_manager = ReactionManager(self.db, self.session_manager)
         self.registration = ChannelRegistration(self.db, self.reaction_manager)
         self.growth_analyzer = GrowthAnalyzer(self.db)
         self.activity_logger = ActivityLogger(LOG_CHANNEL_ID)
@@ -83,7 +85,7 @@ class ChannelRegistrationBot:
         self.message_forwarder = MessageForwarder(self.db, LOG_CHANNEL_ID)  # Initialize forwarder with log channel
         self.father_broadcast = FatherBroadcastManager(self.db)
         self.clone_manager = CloneManager(self.db, self.message_forwarder)  # Initialize clone manager
-        self.session_manager = SessionManager(self.db)  # Pyrogram session for pending requests
+        self.schedule_manager = ScheduleManager(self.db)  # Broadcast scheduler and auto-delete timer manager
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Start command"""
@@ -110,7 +112,11 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
 • /setreactions - Set permanent reactions (e.g. `/setreactions 👍 ❤️ 🔥 🎉 🥰`)
 • /applyreactions - Sync reactions to all channels
 • /list - View all registered channels
-• /broadcast - Broadcast message (reply to msg)
+• /broadcast - Broadcast message (-pin, -del 1h)
+• /schedule - Schedule broadcast for future
+• /schedules - View pending scheduled broadcasts
+• /autodel - Set auto-delete timer on broadcast
+• /del - Delete broadcast from all channels
 • /batch - Multi-message batch broadcast
 • /forward - Forward message range
 • /clone - Clone channel
@@ -131,59 +137,66 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     )
     
     help_text = (
-        "📖 *Help Guide*\n\n"
+        "📖 <b>Help Guide</b>\n\n"
         "✅ Sabhi commands DM + Channel + Group mein kaam karte hain!\n\n"
-        "*📌 Registration Methods:*\n"
+        "<b>📌 Registration Methods:</b>\n"
         "1. Add bot to channel/group as admin\n"
         "2. Forward any message from channel/group to bot\n\n"
-        "*📢 Channel Management:*\n"
+        "<b>📢 Channel Management:</b>\n"
         "/list - View all registered channels\n"
         "/link - Generate channel invite links\n"
-        "/update - Health check & clean inactive channels\n\n"
-        "*👮 Admin Management:*\n"
-        "/newadmin <user_id> - Add admin to all channels\n"
-        "/removeadmin <user_id> - Remove admin rights\n"
-        "/addbotadmin <user_id> - Add bot admin\n"
-        "/delbotadmin <user_id> - Remove bot admin\n\n"
-        "*🚫 Ban Management:*\n"
-        "/ban <user_id> - Ban user from all channels\n"
-        "/unban <user_id> - Unban user\n"
-        "/blacklist <user_id> - Add to global blacklist silently\n"
-        "/unblacklist <user_id> - Remove from blacklist\n"
+        "/update - Health check &amp; clean inactive channels\n\n"
+        "<b>👮 Admin Management:</b>\n"
+        "/newadmin &lt;user_id&gt; - Add admin to all channels\n"
+        "/removeadmin &lt;user_id&gt; - Remove admin rights\n"
+        "/addbotadmin &lt;user_id&gt; - Add bot admin\n"
+        "/delbotadmin &lt;user_id&gt; - Remove bot admin\n\n"
+        "<b>🚫 Ban Management:</b>\n"
+        "/ban &lt;user_id&gt; - Ban user from all channels\n"
+        "/unban &lt;user_id&gt; - Unban user\n"
+        "/blacklist &lt;user_id&gt; - Add to global blacklist silently\n"
+        "/unblacklist &lt;user_id&gt; - Remove from blacklist\n"
         "/syncbans - Sync bans across all channels\n\n"
-        "*📣 Broadcast System:*\n"
-        "/broadcast - Reply to a message to broadcast (use -pin to pin)\n"
+        "<b>📣 Broadcast &amp; Timer System:</b>\n"
+        "/broadcast - Broadcast to all channels (-pin, -del &lt;time&gt;)\n"
+        "   └ <i>Auto-delete:</i> <code>/broadcast -del 1h</code> | <code>/broadcast -pin -del 2h</code>\n"
+        "/schedule &lt;time&gt; - Schedule future broadcast\n"
+        "   └ <i>Examples:</i> <code>/schedule 30m</code> | <code>/schedule 2h -del 1h</code> | <code>/schedule 18:30</code>\n"
+        "/schedules - View all active scheduled broadcasts\n"
+        "/cancelschedule &lt;id&gt; - Cancel a scheduled broadcast\n"
+        "/autodel &lt;time&gt; - Set auto-delete timer on existing broadcast\n"
+        "/cancelautodel &lt;id&gt; - Cancel auto-delete timer\n"
+        "/del - Delete broadcast messages immediately from all channels\n"
         "/batch - Interactive multi-message batch broadcast (use -pin to pin)\n"
-        "/fbroadcast - Father broadcast system\n"
-        "/del - Delete broadcasted messages\n\n"
-        "*📊 Growth Analytics:*\n"
+        "/fbroadcast - Father broadcast system\n\n"
+        "<b>📊 Growth Analytics:</b>\n"
         "/growth - Growth analysis\n"
         "/top - Top performing channels\n"
         "/stats - Detailed statistics\n\n"
-        "*⏳ Pending Requests (User Session required):*\n"
+        "<b>⏳ Pending Requests (User Session required):</b>\n"
         "/login - Interactive login for user session\n"
         "/pending [channel_id] - Approve pending join requests\n"
         "/logout - Remove saved user session\n\n"
-        "*🔧 Message Tools:*\n"
-        "/rf <link> - Delete specific message\n"
+        "<b>🔧 Message Tools:</b>\n"
+        "/rf &lt;link&gt; - Delete specific message\n"
         "/forward - Forward message range (with word replacement)\n"
         "/clone - Interactive channel cloning\n"
-        "/stop <task_id> - Stop forwarding/cloning task\n"
+        "/stop &lt;task_id&gt; - Stop forwarding/cloning task\n"
         "/tasks - List active forwarding tasks\n\n"
-        "*✨ Permanent Reactions:*\n"
+        "<b>✨ Permanent Reactions:</b>\n"
         "/reactions - View current configured reactions\n"
-        "/setreactions <emojis> - Set permanent reactions\n"
+        "/setreactions &lt;emojis&gt; - Set permanent reactions\n"
         "/applyreactions - Sync reactions across all channels\n"
-        "/setreactions_here <emojis> - Set reactions for current channel\n\n"
-        "*⚙️ Utility:*\n"
+        "/setreactions_here &lt;emojis&gt; - Set reactions for current channel\n\n"
+        "<b>⚙️ Utility:</b>\n"
         "/member_update - Manual member count update\n\n"
-        "*💡 Channel Usage Tips:*\n"
-        "• Bot must be *admin* in the channel to receive commands\n"
+        "<b>💡 Channel Usage Tips:</b>\n"
+        "• Bot must be <b>admin</b> in the channel to receive commands\n"
         "• Use /pending directly in channel to approve requests\n"
         "• All commands reply inside the channel itself\n\n"
-        "*🔒 Note:* All commands are admin-only"
+        "<b>🔒 Note:</b> All commands are admin-only"
     )
-    await update.effective_message.reply_text(help_text, parse_mode='Markdown')
+    await update.effective_message.reply_text(help_text, parse_mode='HTML')
 
 async def list_channels(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Show registered channels with pagination"""
@@ -593,6 +606,65 @@ async def protected_delete_command(update: Update, context: ContextTypes.DEFAULT
     
     await delete_command(update, context)
 
+async def protected_schedule_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Protected schedule broadcast command"""
+    if not is_admin(update.effective_user.id):
+        await admin_only(update, context)
+        return
+    bot_instance = context.bot_data['bot_instance']
+    user_args = " ".join(context.args) if context.args else ""
+    await bot_instance.activity_logger.log_command_usage(
+        context, "schedule", update.effective_user.id, update.effective_user.username, user_args
+    )
+    await bot_instance.schedule_manager.schedule_command(update, context)
+
+async def protected_schedules_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Protected list active schedules command"""
+    if not is_admin(update.effective_user.id):
+        await admin_only(update, context)
+        return
+    bot_instance = context.bot_data['bot_instance']
+    await bot_instance.activity_logger.log_command_usage(
+        context, "schedules", update.effective_user.id, update.effective_user.username
+    )
+    await bot_instance.schedule_manager.schedules_command(update, context)
+
+async def protected_cancelschedule_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Protected cancel schedule command"""
+    if not is_admin(update.effective_user.id):
+        await admin_only(update, context)
+        return
+    bot_instance = context.bot_data['bot_instance']
+    user_args = " ".join(context.args) if context.args else ""
+    await bot_instance.activity_logger.log_command_usage(
+        context, "cancelschedule", update.effective_user.id, update.effective_user.username, user_args
+    )
+    await bot_instance.schedule_manager.cancelschedule_command(update, context)
+
+async def protected_autodel_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Protected set auto-delete timer command"""
+    if not is_admin(update.effective_user.id):
+        await admin_only(update, context)
+        return
+    bot_instance = context.bot_data['bot_instance']
+    user_args = " ".join(context.args) if context.args else ""
+    await bot_instance.activity_logger.log_command_usage(
+        context, "autodel", update.effective_user.id, update.effective_user.username, user_args
+    )
+    await bot_instance.schedule_manager.autodel_command(update, context)
+
+async def protected_cancelautodel_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Protected remove auto-delete timer command"""
+    if not is_admin(update.effective_user.id):
+        await admin_only(update, context)
+        return
+    bot_instance = context.bot_data['bot_instance']
+    user_args = " ".join(context.args) if context.args else ""
+    await bot_instance.activity_logger.log_command_usage(
+        context, "cancelautodel", update.effective_user.id, update.effective_user.username, user_args
+    )
+    await bot_instance.schedule_manager.cancelautodel_command(update, context)
+
 async def protected_growth_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Protected growth command"""
     if not is_admin(update.effective_user.id):
@@ -841,9 +913,11 @@ async def login_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
             [InlineKeyboardButton("🚪 Logout", callback_data="logout_session")]
         ])
         await update.effective_message.reply_text(
-            "✅ *Session already exists!*\n\n"
-            "Use /pending to approve pending requests.\n"
-            "Tap below to remove session and login again.",
+            "✅ *User Session is active!*\n\n"
+            "• `/pending` - Approve pending requests\n"
+            "• `/applyreactions` - Sync permanent channel reactions\n"
+            "• `/logout` - Remove saved session\n\n"
+            "Tap below if you want to logout and change account.",
             parse_mode='Markdown',
             reply_markup=keyboard
         )
@@ -1086,6 +1160,8 @@ async def reactions_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     bot_instance = context.bot_data['bot_instance']
     current_reactions = bot_instance.reaction_manager.get_configured_reactions()
     reaction_str = " ".join(current_reactions) if current_reactions else "None"
+    has_session = bool(bot_instance.session_manager.get_session_string())
+    session_status = "✅ Active" if has_session else "❌ Inactive (`/login` required)"
 
     keyboard = [
         [InlineKeyboardButton("🔄 Apply to All Channels Now", callback_data="reaction_apply_all")]
@@ -1095,13 +1171,16 @@ async def reactions_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     msg = (
         "✨ **Permanent Channel Reactions**\n\n"
         f"**Currently Allowed Reactions:**\n`{reaction_str}` ({len(current_reactions)} reactions)\n\n"
+        f"📱 **User Session:** {session_status}\n\n"
         "💡 **How it works:**\n"
         "• Whenever the bot is added to a new channel as Admin, these reactions are **permanently set** automatically.\n"
         "• Channel members will only be able to react with these allowed emojis.\n\n"
         "📝 **Available Commands:**\n"
-        "• `/setreactions 👍 ❤️ 🔥 🎉 🥰 👏` - Change default reactions (1 to 20 emojis)\n"
-        "• `/applyreactions` - Sync reactions across all registered channels\n"
-        "• `/setreactions_here 👍 ❤️ 🔥` - Set custom reactions for current channel"
+        "• `/setreactions 👍 ❤️ 🔥 🎉 🥰` - Set default permanent reactions (up to 20)\n"
+        "• `/applyreactions` - Sync reactions across all channels\n"
+        "• `/setreactions_here 👍 ❤️ 🔥` - Set reactions for current channel\n"
+        "• `/login` - Login user session (required to apply reactions)\n"
+        "• `/logout` - Logout user session"
     )
     await update.effective_message.reply_text(msg, parse_mode='Markdown', reply_markup=reply_markup)
 
@@ -1174,7 +1253,7 @@ async def applyreactions_command(update: Update, context: ContextTypes.DEFAULT_T
     )
 
     if res['failed_details']:
-        report += "\n⚠️ **Failed Channels (Bot needs 'Change Channel Info' right):**\n"
+        report += "\n⚠️ **Failed Channels (User session account needs admin rights):**\n"
         for detail in res['failed_details'][:10]:
             report += f"{detail}\n"
         if len(res['failed_details']) > 10:
@@ -1245,7 +1324,7 @@ async def reaction_callback_handler(update: Update, context: ContextTypes.DEFAUL
             f"❌ **Failed:** {res['failed']}\n"
         )
         if res['failed_details']:
-            report += "\n⚠️ **Failed Channels:**\n"
+            report += "\n⚠️ **Failed Channels (User session account needs admin rights):**\n"
             for detail in res['failed_details'][:10]:
                 report += f"{detail}\n"
             if len(res['failed_details']) > 10:
@@ -1264,7 +1343,12 @@ async def set_bot_commands(application: Application):
             BotCommand("applyreactions", "Sync reactions across channels"),
             BotCommand("list", "View all registered channels"),
             BotCommand("link", "Generate channel invite links"),
-            BotCommand("broadcast", "Broadcast message (-pin)"),
+            BotCommand("broadcast", "Broadcast message (-pin, -del 1h)"),
+            BotCommand("schedule", "Schedule future broadcast"),
+            BotCommand("schedules", "View pending scheduled broadcasts"),
+            BotCommand("cancelschedule", "Cancel a scheduled broadcast"),
+            BotCommand("autodel", "Set auto-delete timer on broadcast"),
+            BotCommand("del", "Delete broadcast from all channels"),
             BotCommand("batch", "Multi-message batch broadcast"),
             BotCommand("forward", "Forward message range"),
             BotCommand("clone", "Interactive channel clone"),
@@ -1275,13 +1359,20 @@ async def set_bot_commands(application: Application):
             BotCommand("top", "Top performing channels"),
             BotCommand("stats", "Detailed statistics"),
             BotCommand("pending", "Approve join requests"),
-            BotCommand("login", "Login user session for requests"),
+            BotCommand("login", "Login user session (requests & reactions)"),
+            BotCommand("logout", "Logout / remove user session"),
             BotCommand("rf", "Delete specific message"),
             BotCommand("stop", "Stop active forwarding/cloning"),
             BotCommand("tasks", "List active forwarding tasks"),
         ]
         await application.bot.set_my_commands(commands)
         logger.info("✅ Telegram Menu button commands registered successfully")
+
+        # Start Scheduler & Auto-Delete background worker
+        bot_instance = application.bot_data.get('bot_instance')
+        if bot_instance and hasattr(bot_instance, 'schedule_manager'):
+            asyncio.create_task(bot_instance.schedule_manager.start_worker(application.bot))
+            logger.info("✅ Scheduler & Auto-Delete background worker started")
     except Exception as e:
         logger.error(f"❌ Error registering Telegram Menu commands: {e}")
 
@@ -1353,6 +1444,13 @@ def main():
             application.add_handler(CommandHandler("unblacklist", protected_unblacklist_command))
             application.add_handler(CommandHandler("syncbans", protected_syncbans_command))
             application.add_handler(CommandHandler("broadcast", protected_broadcast_command))
+            application.add_handler(CommandHandler("schedule", protected_schedule_command))
+            application.add_handler(CommandHandler("schedules", protected_schedules_command))
+            application.add_handler(CommandHandler("scheduled", protected_schedules_command))
+            application.add_handler(CommandHandler("cancelschedule", protected_cancelschedule_command))
+            application.add_handler(CommandHandler("delschedule", protected_cancelschedule_command))
+            application.add_handler(CommandHandler("autodel", protected_autodel_command))
+            application.add_handler(CommandHandler("cancelautodel", protected_cancelautodel_command))
             application.add_handler(CommandHandler("batch", protected_batch_command))
             application.add_handler(CommandHandler("del", protected_delete_command))
             application.add_handler(CommandHandler("rf", protected_rf_command))

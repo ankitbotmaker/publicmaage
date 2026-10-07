@@ -25,6 +25,7 @@ class MongoDBDatabase:
             self.banned_users = self.db['banned_users']
             self.bot_admins = self.db['bot_admins']
             self.settings = self.db['settings']
+            self.scheduled_broadcasts = self.db['scheduled_broadcasts']
             
             # Create indexes
             self.channels.create_index('channel_id', unique=True)
@@ -32,6 +33,9 @@ class MongoDBDatabase:
             self.banned_users.create_index('user_id', unique=True)
             self.bot_admins.create_index('user_id', unique=True)
             self.settings.create_index('setting_name', unique=True)
+            self.scheduled_broadcasts.create_index('schedule_id', unique=True)
+            self.scheduled_broadcasts.create_index([('status', 1), ('schedule_time', 1)])
+            self.broadcasts.create_index('delete_at')
             
             logger.info("✅ MongoDB initialized successfully")
         except Exception as e:
@@ -316,7 +320,7 @@ class MongoDBDatabase:
     
     # ─────────────────── BROADCAST FUNCTIONS ───────────────────
 
-    def save_broadcast(self, broadcast_id, broadcast_results, original_message_id=None, completion_message_id=None):
+    def save_broadcast(self, broadcast_id, broadcast_results, original_message_id=None, completion_message_id=None, delete_at=None):
         """Save broadcast data to MongoDB so it survives bot restarts"""
         try:
             doc = {
@@ -326,6 +330,8 @@ class MongoDBDatabase:
                 'completion_message_id': completion_message_id,
                 'created_at': datetime.now()
             }
+            if delete_at:
+                doc['delete_at'] = delete_at
             self.broadcasts.update_one(
                 {'broadcast_id': broadcast_id},
                 {'$set': doc},
@@ -369,6 +375,116 @@ class MongoDBDatabase:
             logger.info(f"🗑️ Broadcast deleted from DB: {broadcast_id}")
         except Exception as e:
             logger.error(f"❌ Delete broadcast error: {e}")
+
+    def set_broadcast_delete_at(self, broadcast_id, delete_at):
+        """Set or update auto-delete time for a broadcast"""
+        try:
+            self.broadcasts.update_one(
+                {'broadcast_id': broadcast_id},
+                {'$set': {'delete_at': delete_at}}
+            )
+            return True
+        except Exception as e:
+            logger.error(f"❌ Set broadcast delete_at error: {e}")
+            return False
+
+    def remove_broadcast_delete_at(self, broadcast_id):
+        """Remove auto-delete timer from a broadcast"""
+        try:
+            self.broadcasts.update_one(
+                {'broadcast_id': broadcast_id},
+                {'$unset': {'delete_at': ""}}
+            )
+            return True
+        except Exception as e:
+            logger.error(f"❌ Remove broadcast delete_at error: {e}")
+            return False
+
+    def get_due_auto_delete_broadcasts(self):
+        """Get all broadcasts whose delete_at <= datetime.now()"""
+        try:
+            now = datetime.now()
+            return list(self.broadcasts.find({
+                'delete_at': {'$lte': now, '$ne': None}
+            }))
+        except Exception as e:
+            logger.error(f"❌ Get due auto delete broadcasts error: {e}")
+            return []
+
+    # ─────────────────── SCHEDULED BROADCASTS ───────────────────
+
+    def save_scheduled_broadcast(self, schedule_doc):
+        """Save or update a scheduled broadcast"""
+        try:
+            self.scheduled_broadcasts.update_one(
+                {'schedule_id': schedule_doc['schedule_id']},
+                {'$set': schedule_doc},
+                upsert=True
+            )
+            return True
+        except Exception as e:
+            logger.error(f"❌ Save scheduled broadcast error: {e}")
+            return False
+
+    def get_scheduled_broadcast(self, schedule_id):
+        """Get a scheduled broadcast by ID"""
+        try:
+            return self.scheduled_broadcasts.find_one({'schedule_id': schedule_id})
+        except Exception as e:
+            logger.error(f"❌ Get scheduled broadcast error: {e}")
+            return None
+
+    def get_all_pending_scheduled_broadcasts(self):
+        """Get all pending scheduled broadcasts ordered by schedule_time"""
+        try:
+            return list(self.scheduled_broadcasts.find({'status': 'pending'}).sort('schedule_time', 1))
+        except Exception as e:
+            logger.error(f"❌ Get all pending scheduled broadcasts error: {e}")
+            return []
+
+    def get_due_scheduled_broadcasts(self):
+        """Get all scheduled broadcasts that are due to be sent"""
+        try:
+            now = datetime.now()
+            return list(self.scheduled_broadcasts.find({
+                'status': 'pending',
+                'schedule_time': {'$lte': now}
+            }))
+        except Exception as e:
+            logger.error(f"❌ Get due scheduled broadcasts error: {e}")
+            return []
+
+    def update_scheduled_broadcast_status(self, schedule_id, status, broadcast_id=None, error_msg=None):
+        """Update status of a scheduled broadcast"""
+        try:
+            update_data = {
+                'status': status,
+                'updated_at': datetime.now()
+            }
+            if broadcast_id:
+                update_data['broadcast_id'] = broadcast_id
+            if error_msg:
+                update_data['error'] = error_msg
+            self.scheduled_broadcasts.update_one(
+                {'schedule_id': schedule_id},
+                {'$set': update_data}
+            )
+            return True
+        except Exception as e:
+            logger.error(f"❌ Update scheduled broadcast status error: {e}")
+            return False
+
+    def cancel_scheduled_broadcast(self, schedule_id):
+        """Cancel and delete a pending scheduled broadcast"""
+        try:
+            result = self.scheduled_broadcasts.delete_one({
+                'schedule_id': schedule_id,
+                'status': 'pending'
+            })
+            return result.deleted_count > 0
+        except Exception as e:
+            logger.error(f"❌ Cancel scheduled broadcast error: {e}")
+            return False
 
     # ────────────────────────────────────────────────────────────
 
