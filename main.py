@@ -115,7 +115,9 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
 • /broadcast - Broadcast message (-pin, -del 1h)
 • /schedule - Schedule broadcast for future
 • /schedules - View pending scheduled broadcasts
+• /cancelschedule - Cancel a scheduled broadcast
 • /autodel - Set auto-delete timer on broadcast
+• /cancelautodel - Cancel auto-delete timer
 • /del - Delete broadcast from all channels
 • /batch - Multi-message batch broadcast
 • /forward - Forward message range
@@ -1338,32 +1340,43 @@ async def set_bot_commands(application: Application):
         commands = [
             BotCommand("start", "Start bot & check status"),
             BotCommand("help", "Full command help guide"),
-            BotCommand("reactions", "View allowed permanent reactions"),
-            BotCommand("setreactions", "Set permanent channel reactions"),
-            BotCommand("applyreactions", "Sync reactions across channels"),
-            BotCommand("list", "View all registered channels"),
-            BotCommand("link", "Generate channel invite links"),
             BotCommand("broadcast", "Broadcast message (-pin, -del 1h)"),
             BotCommand("schedule", "Schedule future broadcast"),
             BotCommand("schedules", "View pending scheduled broadcasts"),
             BotCommand("cancelschedule", "Cancel a scheduled broadcast"),
             BotCommand("autodel", "Set auto-delete timer on broadcast"),
+            BotCommand("cancelautodel", "Cancel auto-delete timer"),
             BotCommand("del", "Delete broadcast from all channels"),
             BotCommand("batch", "Multi-message batch broadcast"),
+            BotCommand("fbroadcast", "Father broadcast system"),
+            BotCommand("reactions", "View allowed permanent reactions"),
+            BotCommand("setreactions", "Set permanent channel reactions"),
+            BotCommand("applyreactions", "Sync reactions across channels"),
+            BotCommand("setreactions_here", "Set reactions for current chat"),
+            BotCommand("list", "View all registered channels"),
+            BotCommand("link", "Generate channel invite links"),
+            BotCommand("update", "Check & clean inactive channels"),
             BotCommand("forward", "Forward message range"),
             BotCommand("clone", "Interactive channel clone"),
+            BotCommand("stop", "Stop active forwarding/cloning"),
+            BotCommand("tasks", "List active forwarding tasks"),
+            BotCommand("rf", "Delete specific message"),
             BotCommand("ban", "Ban user from all channels"),
             BotCommand("unban", "Unban user from all channels"),
+            BotCommand("blacklist", "Add user to global blacklist"),
+            BotCommand("unblacklist", "Remove user from blacklist"),
             BotCommand("syncbans", "Sync bans across all channels"),
             BotCommand("growth", "Growth analysis"),
             BotCommand("top", "Top performing channels"),
             BotCommand("stats", "Detailed statistics"),
+            BotCommand("member_update", "Update member counts"),
             BotCommand("pending", "Approve join requests"),
             BotCommand("login", "Login user session (requests & reactions)"),
             BotCommand("logout", "Logout / remove user session"),
-            BotCommand("rf", "Delete specific message"),
-            BotCommand("stop", "Stop active forwarding/cloning"),
-            BotCommand("tasks", "List active forwarding tasks"),
+            BotCommand("newadmin", "Add admin to all channels"),
+            BotCommand("removeadmin", "Remove admin from channels"),
+            BotCommand("addbotadmin", "Add bot admin"),
+            BotCommand("delbotadmin", "Remove bot admin"),
         ]
         await application.bot.set_my_commands(commands)
         logger.info("✅ Telegram Menu button commands registered successfully")
