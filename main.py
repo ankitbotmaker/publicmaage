@@ -1365,15 +1365,15 @@ def main():
     retry_delay = 5
     application = None
     
+    # Start Flask server in a separate thread for uptimerobot
+    flask_thread = Thread(target=run_flask)
+    flask_thread.daemon = True
+    flask_thread.start()
+    logger.info(f"✅ Flask server started on port {PORT}")
+    
     for attempt in range(max_retries):
         try:
             logger.info(f"🚀 Starting bot (attempt {attempt + 1}/{max_retries})...")
-            
-            # Start Flask server in a separate thread for uptimerobot
-            flask_thread = Thread(target=run_flask)
-            flask_thread.daemon = True
-            flask_thread.start()
-            logger.info("✅ Flask server started on port 8000")
             
             # Create application and remove Menu commands via post_init
             application = Application.builder().token(BOT_TOKEN).post_init(remove_bot_commands).build()
