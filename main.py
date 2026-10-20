@@ -2,7 +2,7 @@
 import logging
 import os
 from config import BOT_TOKEN, MONGODB_URL, ADMIN_IDS, LOG_CHANNEL_ID, PORT
-from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, BotCommand
+from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, BotCommand, MenuButtonDefault
 from telegram.ext import Application, CommandHandler, MessageHandler, filters, ChatMemberHandler, ContextTypes, CallbackQueryHandler, ChatJoinRequestHandler, ConversationHandler, ApplicationHandlerStop
 from mongodb_database import MongoDBDatabase
 from register import ChannelRegistration
@@ -139,13 +139,16 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     )
     
     help_text = (
-        "📖 <b>Help Guide</b>\n\n"
+        "📖 <b>Bot Commands Guide (/help)</b>\n\n"
         "✅ Sabhi commands DM + Channel + Group mein kaam karte hain!\n\n"
         "<b>📌 Registration Methods:</b>\n"
         "1. Add bot to channel/group as admin\n"
         "2. Forward any message from channel/group to bot\n\n"
+        "<b>⚡ Basic Commands:</b>\n"
+        "/start - Start bot &amp; check status\n"
+        "/help - View full command guide\n\n"
         "<b>📢 Channel Management:</b>\n"
-        "/list - View all registered channels\n"
+        "/list - View all registered channels (with pagination)\n"
         "/link - Generate channel invite links\n"
         "/update - Health check &amp; clean inactive channels\n\n"
         "<b>👮 Admin Management:</b>\n"
@@ -164,8 +167,8 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "   └ <i>Auto-delete:</i> <code>/broadcast -del 1h</code> | <code>/broadcast -pin -del 2h</code>\n"
         "/schedule &lt;time&gt; - Schedule future broadcast\n"
         "   └ <i>Examples:</i> <code>/schedule 30m</code> | <code>/schedule 2h -del 1h</code> | <code>/schedule 18:30</code>\n"
-        "/schedules - View all active scheduled broadcasts\n"
-        "/cancelschedule &lt;id&gt; - Cancel a scheduled broadcast\n"
+        "/schedules - View active scheduled broadcasts (Alias: <code>/scheduled</code>)\n"
+        "/cancelschedule &lt;id&gt; - Cancel scheduled broadcast (Alias: <code>/delschedule</code>)\n"
         "/autodel &lt;time&gt; - Set auto-delete timer on existing broadcast\n"
         "/cancelautodel &lt;id&gt; - Cancel auto-delete timer\n"
         "/del - Delete broadcast messages immediately from all channels\n"
@@ -177,10 +180,11 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "/stats - Detailed statistics\n\n"
         "<b>⏳ Pending Requests (User Session required):</b>\n"
         "/login - Interactive login for user session\n"
-        "/pending [channel_id] - Approve pending join requests\n"
+        "/pending [channel_id] - Approve pending join requests (Alias: <code>/approve</code>)\n"
         "/logout - Remove saved user session\n\n"
         "<b>🔧 Message Tools:</b>\n"
-        "/rf &lt;link&gt; - Delete specific message\n"
+        "/rf &lt;link&gt; - Delete specific message from channel\n"
+        "/confirm_rf - Confirm message deletion\n"
         "/forward - Forward message range (with word replacement)\n"
         "/clone - Interactive channel cloning\n"
         "/stop &lt;task_id&gt; - Stop forwarding/cloning task\n"
@@ -188,7 +192,7 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "<b>✨ Permanent Reactions:</b>\n"
         "/reactions - View current configured reactions\n"
         "/setreactions &lt;emojis&gt; - Set permanent reactions\n"
-        "/applyreactions - Sync reactions across all channels\n"
+        "/applyreactions - Sync reactions across all channels (Alias: <code>/syncreactions</code>)\n"
         "/setreactions_here &lt;emojis&gt; - Set reactions for current channel\n\n"
         "<b>⚙️ Utility:</b>\n"
         "/member_update - Manual member count update\n\n"
@@ -1334,60 +1338,26 @@ async def reaction_callback_handler(update: Update, context: ContextTypes.DEFAUL
 
         await query.edit_message_text(report, parse_mode='Markdown')
 
-async def set_bot_commands(application: Application):
-    """Register commands for the Telegram Menu button popup"""
+async def remove_bot_commands(application: Application):
+    """Remove Telegram Menu button commands and start background worker"""
     try:
-        commands = [
-            BotCommand("start", "Start bot & check status"),
-            BotCommand("help", "Full command help guide"),
-            BotCommand("broadcast", "Broadcast message (-pin, -del 1h)"),
-            BotCommand("schedule", "Schedule future broadcast"),
-            BotCommand("schedules", "View pending scheduled broadcasts"),
-            BotCommand("cancelschedule", "Cancel a scheduled broadcast"),
-            BotCommand("autodel", "Set auto-delete timer on broadcast"),
-            BotCommand("cancelautodel", "Cancel auto-delete timer"),
-            BotCommand("del", "Delete broadcast from all channels"),
-            BotCommand("batch", "Multi-message batch broadcast"),
-            BotCommand("fbroadcast", "Father broadcast system"),
-            BotCommand("reactions", "View allowed permanent reactions"),
-            BotCommand("setreactions", "Set permanent channel reactions"),
-            BotCommand("applyreactions", "Sync reactions across channels"),
-            BotCommand("setreactions_here", "Set reactions for current chat"),
-            BotCommand("list", "View all registered channels"),
-            BotCommand("link", "Generate channel invite links"),
-            BotCommand("update", "Check & clean inactive channels"),
-            BotCommand("forward", "Forward message range"),
-            BotCommand("clone", "Interactive channel clone"),
-            BotCommand("stop", "Stop active forwarding/cloning"),
-            BotCommand("tasks", "List active forwarding tasks"),
-            BotCommand("rf", "Delete specific message"),
-            BotCommand("ban", "Ban user from all channels"),
-            BotCommand("unban", "Unban user from all channels"),
-            BotCommand("blacklist", "Add user to global blacklist"),
-            BotCommand("unblacklist", "Remove user from blacklist"),
-            BotCommand("syncbans", "Sync bans across all channels"),
-            BotCommand("growth", "Growth analysis"),
-            BotCommand("top", "Top performing channels"),
-            BotCommand("stats", "Detailed statistics"),
-            BotCommand("member_update", "Update member counts"),
-            BotCommand("pending", "Approve join requests"),
-            BotCommand("login", "Login user session (requests & reactions)"),
-            BotCommand("logout", "Logout / remove user session"),
-            BotCommand("newadmin", "Add admin to all channels"),
-            BotCommand("removeadmin", "Remove admin from channels"),
-            BotCommand("addbotadmin", "Add bot admin"),
-            BotCommand("delbotadmin", "Remove bot admin"),
-        ]
-        await application.bot.set_my_commands(commands)
-        logger.info("✅ Telegram Menu button commands registered successfully")
+        await application.bot.delete_my_commands()
+        try:
+            await application.bot.set_chat_menu_button(menu_button=MenuButtonDefault())
+        except Exception as e:
+            logger.warning(f"Could not reset menu button: {e}")
+        logger.info("✅ Telegram Menu button removed successfully")
+    except Exception as e:
+        logger.error(f"❌ Error removing Telegram Menu commands: {e}")
 
+    try:
         # Start Scheduler & Auto-Delete background worker
         bot_instance = application.bot_data.get('bot_instance')
         if bot_instance and hasattr(bot_instance, 'schedule_manager'):
             asyncio.create_task(bot_instance.schedule_manager.start_worker(application.bot))
             logger.info("✅ Scheduler & Auto-Delete background worker started")
     except Exception as e:
-        logger.error(f"❌ Error registering Telegram Menu commands: {e}")
+        logger.error(f"❌ Error starting scheduler worker: {e}")
 
 def main():
     """Start the bot"""
@@ -1405,8 +1375,8 @@ def main():
             flask_thread.start()
             logger.info("✅ Flask server started on port 8000")
             
-            # Create application with Menu commands post_init
-            application = Application.builder().token(BOT_TOKEN).post_init(set_bot_commands).build()
+            # Create application and remove Menu commands via post_init
+            application = Application.builder().token(BOT_TOKEN).post_init(remove_bot_commands).build()
             
             # Initialize bot instance and store in bot_data
             bot_instance = ChannelRegistrationBot()
