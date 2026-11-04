@@ -323,9 +323,11 @@ class MongoDBDatabase:
     def save_broadcast(self, broadcast_id, broadcast_results, original_message_id=None, completion_message_id=None, delete_at=None):
         """Save broadcast data to MongoDB so it survives bot restarts"""
         try:
+            # Ensure all keys in broadcast_results are strings for BSON compliance
+            sanitized_results = {str(k): v for k, v in broadcast_results.items()} if isinstance(broadcast_results, dict) else broadcast_results
             doc = {
                 'broadcast_id': broadcast_id,
-                'results': broadcast_results,
+                'results': sanitized_results,
                 'original_message_id': original_message_id,
                 'completion_message_id': completion_message_id,
                 'created_at': datetime.now()

@@ -7,6 +7,7 @@ from telegram.error import BadRequest, Forbidden
 import html
 import asyncio
 import time
+from datetime import datetime, timedelta
 
 logger = logging.getLogger(__name__)
 
@@ -534,7 +535,14 @@ To delete this broadcast from all channels manually, use:
                 if len(failed_channels) > 5:
                     result_message += f"... and {len(failed_channels) - 5} more"
 
-            await status_message.edit_text(result_message)
+            try:
+                await status_message.edit_text(result_message)
+            except Exception as edit_err:
+                logger.warning(f"Could not edit status message with broadcast completion: {edit_err}")
+                try:
+                    await update.message.reply_text(result_message)
+                except Exception:
+                    pass
 
             # Log broadcast to activity logger - FIXED: Now broadcast_id will be properly logged
             try:
@@ -623,7 +631,14 @@ To get broadcast ID, check the broadcast completion message.
 • ❌ Failed Deletes: {failed_deletes}
 """
 
-            await status_message.edit_text(result_message)
+            try:
+                await status_message.edit_text(result_message)
+            except Exception as edit_err:
+                logger.warning(f"Could not edit status message with broadcast completion: {edit_err}")
+                try:
+                    await update.message.reply_text(result_message)
+                except Exception:
+                    pass
 
             # Log broadcast deletion to activity logger
             try:

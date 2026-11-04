@@ -202,7 +202,7 @@ async def perform_broadcast_delete(bot: Bot, db, broadcast_id: str, status_messa
             msg_ids = channel_data.get('message_ids') or ([channel_data.get('message_id')] if channel_data.get('message_id') else [])
             for mid in msg_ids:
                 try:
-                    await bot.delete_message(chat_id=channel_id, message_id=mid)
+                    await bot.delete_message(chat_id=int(channel_id), message_id=mid)
                     successful_deletes += 1
                 except Exception as e:
                     failed_deletes += 1
