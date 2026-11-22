@@ -482,6 +482,24 @@ async def protected_link_command(update: Update, context: ContextTypes.DEFAULT_T
     
     await link_command(update, context)
 
+async def link_callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Handle callback queries for /link options (public / private / all)"""
+    query = update.callback_query
+    await query.answer()
+
+    if not is_admin(query.from_user.id):
+        await query.answer("❌ You don't have permission!", show_alert=True)
+        return
+
+    bot_instance = context.bot_data['bot_instance']
+    data = query.data
+    if data == "link_public":
+        await bot_instance.link_generator.generate_channel_links(update, context, filter_type="public")
+    elif data == "link_private":
+        await bot_instance.link_generator.generate_channel_links(update, context, filter_type="private")
+    elif data == "link_all":
+        await bot_instance.link_generator.generate_channel_links(update, context, filter_type="all")
+
 # Modified command handlers with admin check और logging
 async def protected_ban_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Protected ban command"""
@@ -1478,6 +1496,8 @@ def main():
             application.add_handler(CallbackQueryHandler(session_callback_handler, pattern="^(logout_session|approve_all_pending)$"))
             # Add callback query handler for reaction sync
             application.add_handler(CallbackQueryHandler(reaction_callback_handler, pattern="^reaction_apply_all$"))
+            # Add callback query handler for link options (public / private / all)
+            application.add_handler(CallbackQueryHandler(link_callback_handler, pattern="^link_"))
             
             # Intercept messages for batch broadcast collection in private chat (group -1 to run first)
             application.add_handler(MessageHandler(filters.ChatType.PRIVATE & ~filters.COMMAND, handle_batch_collect_message), group=-1)
