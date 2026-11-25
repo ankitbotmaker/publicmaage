@@ -314,6 +314,9 @@ async def send_channel_page(update: Update, context: ContextTypes.DEFAULT_TYPE, 
 async def handle_page_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Handle pagination callback queries"""
     query = update.callback_query
+    if not is_admin(query.from_user.id):
+        await query.answer("❌ You don't have permission!", show_alert=True)
+        return
     await query.answer()
     
     # Extract page number from callback data
@@ -329,6 +332,8 @@ async def handle_page_callback(update: Update, context: ContextTypes.DEFAULT_TYP
 
 async def handle_forwarded_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Handle forwarded messages"""
+    if not update.effective_user or not is_admin(update.effective_user.id):
+        return
     bot_instance = context.bot_data['bot_instance']
     await bot_instance.registration.handle_forwarded_message(update, context)
 
@@ -485,11 +490,10 @@ async def protected_link_command(update: Update, context: ContextTypes.DEFAULT_T
 async def link_callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Handle callback queries for /link options (public / private / all)"""
     query = update.callback_query
-    await query.answer()
-
     if not is_admin(query.from_user.id):
         await query.answer("❌ You don't have permission!", show_alert=True)
         return
+    await query.answer()
 
     bot_instance = context.bot_data['bot_instance']
     data = query.data
@@ -606,6 +610,11 @@ async def handle_batch_collect_message(update: Update, context: ContextTypes.DEF
     if not update.message:
         return
     if context.user_data.get('batch_broadcast', {}).get('active'):
+        bot_inst = context.bot_data.get('bot_instance')
+        if bot_inst and update.effective_user.id in bot_inst.session_manager._pending_login:
+            return
+        if any(k in context.user_data for k in ('clone_source_id', 'clone_target_id', 'clone_start_msg')):
+            return
         bot_instance = context.bot_data.get('bot_instance')
         if bot_instance:
             if not hasattr(bot_instance, 'ban_manager'):
@@ -1136,11 +1145,10 @@ async def logout_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def session_callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Handle inline button callbacks for logout and approve_all_pending"""
     query = update.callback_query
-    await query.answer()
-
     if not is_admin(query.from_user.id):
         await query.answer("❌ You don't have permission!", show_alert=True)
         return
+    await query.answer()
 
     bot_instance = context.bot_data['bot_instance']
 
@@ -1328,11 +1336,10 @@ async def setreactions_here_command(update: Update, context: ContextTypes.DEFAUL
 async def reaction_callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Handle reaction inline button callbacks"""
     query = update.callback_query
-    await query.answer()
-
     if not is_admin(query.from_user.id):
         await query.answer("❌ You don't have permission!", show_alert=True)
         return
+    await query.answer()
 
     if query.data == "reaction_apply_all":
         bot_instance = context.bot_data['bot_instance']
@@ -1459,7 +1466,26 @@ def main():
             application.add_handler(CommandHandler("forward", protected_forward_command))  # Forward command
             application.add_handler(CommandHandler("stop", protected_stop_command))        # Stop command
             application.add_handler(CommandHandler("tasks", protected_tasks_command))      # Tasks command
-            application.add_handler(CommandHandler("fbroadcast", bot_instance.father_broadcast.fbroadcast))      # Father broadcast command
+            application.add_handler(CommandHandler("fbroadcast", bot_instance.father_broadcast.fbroadcast))
+            async def addbot_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+                if not is_admin(update.effective_user.id):
+                    await admin_only(update, context)
+                    return
+                if not context.args:
+                    await update.effective_message.reply_text("❌ Usage: /addbot <bot_token>")
+                    return
+                token = context.args[0].strip()
+                if ":" not in token:
+                    await update.effective_message.reply_text("❌ Invalid bot token format.")
+                    return
+                bot_inst = context.bot_data['bot_instance']
+                bot_inst.db.add_bot_token(token, update.effective_user.id)
+                try:
+                    await update.effective_message.delete()
+                except Exception:
+                    pass
+                await update.effective_message.reply_text(f"✅ Child bot token added: `{token[:6]}...{token[-4:]}`", parse_mode='Markdown')
+            application.add_handler(CommandHandler("addbot", addbot_command))      # Father broadcast command
 
             # Reaction management commands
             application.add_handler(CommandHandler("reactions", reactions_command))
@@ -1491,7 +1517,13 @@ def main():
             # Add callback query handler for pagination
             application.add_handler(CallbackQueryHandler(handle_page_callback, pattern="^page_"))
             # Add callback query handler for batch broadcast buttons
-            application.add_handler(CallbackQueryHandler(batch_callback_handler, pattern="^batch_"))
+            async def protected_batch_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+                query = update.callback_query
+                if not is_admin(query.from_user.id):
+                    await query.answer("❌ You don't have permission!", show_alert=True)
+                    return
+                await batch_callback_handler(update, context)
+            application.add_handler(CallbackQueryHandler(protected_batch_callback, pattern="^batch_"))
             # Add callback query handler for session buttons (logout, approve_all_pending)
             application.add_handler(CallbackQueryHandler(session_callback_handler, pattern="^(logout_session|approve_all_pending)$"))
             # Add callback query handler for reaction sync

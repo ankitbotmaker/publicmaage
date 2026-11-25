@@ -1,7 +1,7 @@
 # mongodb_database.py - MongoDB operations
 import logging
 from pymongo import MongoClient
-from datetime import datetime
+from datetime import datetime, timedelta
 import os
 from config import MONGODB_URL
 
@@ -241,7 +241,7 @@ class MongoDBDatabase:
         """Calculate today's member growth"""
         try:
             today_start = datetime.now().replace(hour=0, minute=0, second=0, microsecond=0)
-            yesterday_start = today_start.replace(day=today_start.day-1)
+            yesterday_start = today_start - timedelta(days=1)
             
             # Get today's latest count
             today_record = self.member_counts.find_one(
@@ -296,7 +296,7 @@ class MongoDBDatabase:
     def cleanup_inactive_channels(self, days_inactive=30):
         """Clean up channels that have been inactive for specified days"""
         try:
-            cutoff_date = datetime.now().replace(day=datetime.now().day - days_inactive)
+            cutoff_date = datetime.now() - timedelta(days=days_inactive)
             
             result = self.channels.update_many(
                 {

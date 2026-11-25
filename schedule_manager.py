@@ -551,11 +551,7 @@ To cancel auto-delete timer:
                             message_id=sent_message.message_id,
                             disable_notification=silent_pin
                         )
-                        # Clean service pin message
-                        try:
-                            await bot.delete_message(chat_id=channel_id, message_id=sent_message.message_id + 1)
-                        except Exception:
-                            pass
+
                     except Exception as pin_err:
                         logger.warning(f"Could not pin message in {channel_id}: {pin_err}")
 

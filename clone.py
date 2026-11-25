@@ -24,7 +24,7 @@ class CloneManager:
     async def start_clone(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
         """Start the /clone conversation"""
         # Admin check
-        if update.effective_user.id not in ADMIN_IDS:
+        if update.effective_user.id not in ADMIN_IDS and update.effective_user.id not in self.db.get_bot_admins():
             await update.message.reply_text("❌ You don't have permission to use this command.")
             return ConversationHandler.END
 

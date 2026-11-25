@@ -303,7 +303,7 @@ Note: Supports all media types, buttons, animations, stickers, and text formatti
             broadcast_results = {}
             
             # Generate broadcast ID before starting
-            broadcast_id = f"broadcast_{update.message.message_id}"
+            broadcast_id = f"broadcast_{int(time.time())}_{update.message.message_id}"
             
             # Store original message ID mapping (temporary, used after loop)
             original_message_id = message_to_broadcast.message_id
@@ -449,14 +449,7 @@ Note: Supports all media types, buttons, animations, stickers, and text formatti
                                 message_id=sent_message.message_id,
                                 disable_notification=silent_pin
                             )
-                            # Automatically delete the "message is pinned" service alert
-                            try:
-                                await context.bot.delete_message(
-                                    chat_id=channel_id,
-                                    message_id=sent_message.message_id + 1
-                                )
-                            except Exception:
-                                pass
+
                         except Exception as pin_err:
                             logger.warning(f"Could not pin message in {channel_id}: {pin_err}")
                     
@@ -467,16 +460,6 @@ Note: Supports all media types, buttons, animations, stickers, and text formatti
                         'message_id': sent_message.message_id
                     }
                     
-                    # Update status periodically
-                    if (successful_broadcasts + failed_broadcasts) % 5 == 0:
-                        await status_message.edit_text(
-                            f"🔄 Broadcasting{pin_status_str}...\n"
-                            f"✅ Successful: {successful_broadcasts}\n"
-                            f"❌ Failed: {failed_broadcasts}\n"
-                            f"📊 Progress: {successful_broadcasts + failed_broadcasts}/{len(channels)}"
-                        )
-                    
-                    # Small delay to avoid rate limits
                     await asyncio.sleep(0.5)
                     
                 except BadRequest as e:
@@ -500,6 +483,18 @@ Note: Supports all media types, buttons, animations, stickers, and text formatti
                         'status': 'failed',
                         'reason': f'Unexpected error: {str(e)[:50]}'
                     }
+
+                # Update status periodically outside channel try/except
+                if (successful_broadcasts + failed_broadcasts) % 5 == 0:
+                    try:
+                        await status_message.edit_text(
+                            f"🔄 Broadcasting{pin_status_str}...\n"
+                            f"✅ Successful: {successful_broadcasts}\n"
+                            f"❌ Failed: {failed_broadcasts}\n"
+                            f"📊 Progress: {successful_broadcasts + failed_broadcasts}/{len(channels)}"
+                        )
+                    except Exception:
+                        pass
 
             # Calculate delete_at if auto_delete_seconds is set
             delete_at = (datetime.now() + timedelta(seconds=auto_delete_seconds)) if auto_delete_seconds else None
@@ -825,13 +820,7 @@ To get broadcast ID, check the broadcast completion message.
                                     message_id=sent_msg.message_id,
                                     disable_notification=silent_pin
                                 )
-                                try:
-                                    await context.bot.delete_message(
-                                        chat_id=channel_id,
-                                        message_id=sent_msg.message_id + 1
-                                    )
-                                except Exception:
-                                    pass
+
                             except Exception as pin_err:
                                 logger.warning(f"Pin failed in {channel_id}: {pin_err}")
 
@@ -892,7 +881,14 @@ To delete ALL these messages from all channels:
 • `/del {broadcast_id}` - Using broadcast ID
 • Or reply to this message with `/del`
 """
-            await status_msg.edit_text(result_message)
+            try:
+                await status_msg.edit_text(result_message)
+            except Exception as edit_err:
+                logger.warning(f"Could not edit batch status message: {edit_err}")
+                try:
+                    await update.effective_message.reply_text(result_message)
+                except Exception:
+                    pass
 
         except Exception as e:
             logger.error(f"Batch broadcast execution error: {e}")

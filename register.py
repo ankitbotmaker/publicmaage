@@ -295,8 +295,8 @@ Status: {status_message}
                     await bot_instance.activity_logger.log_error(
                         context=context,
                         error_message=str(e),
-                        command="bot_added_to_channel",
-                        user_id=update.effective_user.id if update.effective_user else None
+                        command="_apply_global_bans",
+                        user_id=None
                     )
             except Exception as log_error:
                 logger.error(f"Error logging error: {log_error}")
@@ -364,6 +364,9 @@ Status: {status_message}
             return False, "Bot was kicked/banned from channel"
             
         except Exception as e:
+            err_lower = str(e).lower()
+            if any(k in err_lower for k in ("timed out", "timeout", "flood", "retry", "network", "connection")):
+                return True, f"Skipped removal (temporary error: {str(e)[:40]})"
             return False, f"Error: {str(e)[:50]}..."
 
     async def update_channel_list(self, update: Update, context: ContextTypes.DEFAULT_TYPE):

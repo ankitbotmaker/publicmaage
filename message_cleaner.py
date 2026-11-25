@@ -213,55 +213,20 @@ class MessageCleaner:
                         )
                     )
                 elif "message can't be deleted" in error_message:
-                    # Try alternative method - check if it's a forwarded message
-                    try:
-                        # Get the message first to check its properties
-                        message = await context.bot.get_message(chat_id=channel_id, message_id=message_id)
-                        
-                        # If it's a forwarded message, we might not be able to delete it
-                        if message.forward_from or message.forward_from_chat:
-                            await context.bot.edit_message_text(
-                                chat_id=update.effective_chat.id,
-                                message_id=progress_msg.message_id,
-                                text=(
-                                    f"❌ **Cannot Delete Forwarded Message**\n\n"
-                                    f"**Channel:** {channel_name}\n"
-                                    f"**Message ID:** {message_id}\n\n"
-                                    f"This appears to be a forwarded message.\n"
-                                    f"Forwarded messages can only be deleted by their original sender."
-                                )
-                            )
-                        else:
-                            await context.bot.edit_message_text(
-                                chat_id=update.effective_chat.id,
-                                message_id=progress_msg.message_id,
-                                text=(
-                                    f"❌ **Cannot Delete Message**\n\n"
-                                    f"**Channel:** {channel_name}\n"
-                                    f"**Message ID:** {message_id}\n\n"
-                                    f"Possible reasons:\n"
-                                    f"• Message is too old (48+ hours)\n"
-                                    f"• Message was sent by another admin\n"
-                                    f"• Bot doesn't have sufficient permissions\n"
-                                    f"• It's a service message"
-                                )
-                            )
-                    except Exception as detail_error:
-                        # If we can't get message details, show generic error
-                        await context.bot.edit_message_text(
-                            chat_id=update.effective_chat.id,
-                            message_id=progress_msg.message_id,
-                            text=(
-                                f"❌ **Cannot Delete Message**\n\n"
-                                f"**Channel:** {channel_name}\n"
-                                f"**Message ID:** {message_id}\n\n"
-                                f"Telegram restriction: {str(e)}\n\n"
-                                f"**Solutions:**\n"
-                                f"1. Make sure bot has 'Delete Messages' permission\n"
-                                f"2. Message should be less than 48 hours old\n"
-                                f"3. Bot can only delete its own messages in channels"
-                            )
+                    await context.bot.edit_message_text(
+                        chat_id=update.effective_chat.id,
+                        message_id=progress_msg.message_id,
+                        text=(
+                            f"❌ **Cannot Delete Message**\n\n"
+                            f"**Channel:** {channel_name}\n"
+                            f"**Message ID:** {message_id}\n\n"
+                            f"Possible reasons:\n"
+                            f"• Message is too old (48+ hours)\n"
+                            f"• Message was sent by another admin\n"
+                            f"• Bot doesn't have sufficient permissions\n"
+                            f"• It's a service message"
                         )
+                    )
                 
                 elif "chat not found" in error_message or "bot was kicked" in error_message:
                     await context.bot.edit_message_text(

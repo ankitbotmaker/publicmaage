@@ -465,170 +465,18 @@ https://t.me/c/3586558422/26787
             del self.stop_flags[task_id]
     
     async def _send_with_basic_cleaning(self, context, source_chat_id, message_id, target_chat_id, replacements):
-        """Send message with basic cleaning when log channel is not available"""
+        """Fallback copy when log channel processing is unavailable (PTB has no get_message API)."""
         try:
-            # First, get the message to check its content
-            original_msg = await context.bot.get_message(
-                chat_id=source_chat_id,
-                message_id=message_id
+            await context.bot.copy_message(
+                chat_id=target_chat_id,
+                from_chat_id=source_chat_id,
+                message_id=message_id,
+                disable_notification=True
             )
-            
-            # Check if message has text/caption
-            has_text = original_msg.text or original_msg.caption
-            
-            # ALWAYS apply cleaning when there are replacements OR for any text message
-            if has_text or replacements:
-                # Get text and caption
-                original_text = original_msg.text or ""
-                original_caption = original_msg.caption or ""
-                
-                # ALWAYS apply cleaning - no conditional check
-                cleaned_text = self.clean_message_content(original_text, replacements) if original_text else None
-                cleaned_caption = self.clean_message_content(original_caption, replacements) if original_caption else None
-                
-                # Use cleaned text/caption if available, otherwise use original
-                final_text = cleaned_text or original_text
-                final_caption = cleaned_caption or original_caption
-                
-                # Ensure hidden links are removed even if no replacements
-                if final_text and not replacements:
-                    final_text = self.remove_hidden_links(final_text)
-                if final_caption and not replacements:
-                    final_caption = self.remove_hidden_links(final_caption)
-                
-                # Send based on message type
-                if original_msg.photo:
-                    await context.bot.send_photo(
-                        chat_id=target_chat_id,
-                        photo=original_msg.photo[-1].file_id,
-                        caption=final_caption,
-                        disable_notification=True
-                    )
-                elif original_msg.video:
-                    await context.bot.send_video(
-                        chat_id=target_chat_id,
-                        video=original_msg.video.file_id,
-                        caption=final_caption,
-                        disable_notification=True
-                    )
-                elif original_msg.document:
-                    await context.bot.send_document(
-                        chat_id=target_chat_id,
-                        document=original_msg.document.file_id,
-                        caption=final_caption,
-                        disable_notification=True
-                    )
-                elif original_msg.audio:
-                    await context.bot.send_audio(
-                        chat_id=target_chat_id,
-                        audio=original_msg.audio.file_id,
-                        caption=final_caption,
-                        disable_notification=True
-                    )
-                elif original_msg.voice:
-                    await context.bot.send_voice(
-                        chat_id=target_chat_id,
-                        voice=original_msg.voice.file_id,
-                        caption=final_caption,
-                        disable_notification=True
-                    )
-                elif original_msg.sticker:
-                    await context.bot.send_sticker(
-                        chat_id=target_chat_id,
-                        sticker=original_msg.sticker.file_id,
-                        disable_notification=True
-                    )
-                elif original_msg.animation:
-                    await context.bot.send_animation(
-                        chat_id=target_chat_id,
-                        animation=original_msg.animation.file_id,
-                        caption=final_caption,
-                        disable_notification=True
-                    )
-                elif original_msg.text:
-                    # Text message
-                    await context.bot.send_message(
-                        chat_id=target_chat_id,
-                        text=final_text,
-                        disable_notification=True
-                    )
-                else:
-                    # Other message types with caption
-                    if original_caption:
-                        # For media with caption, resend with cleaned caption
-                        if original_msg.photo:
-                            await context.bot.send_photo(
-                                chat_id=target_chat_id,
-                                photo=original_msg.photo[-1].file_id,
-                                caption=final_caption,
-                                disable_notification=True
-                            )
-                        elif original_msg.video:
-                            await context.bot.send_video(
-                                chat_id=target_chat_id,
-                                video=original_msg.video.file_id,
-                                caption=final_caption,
-                                disable_notification=True
-                            )
-                        elif original_msg.document:
-                            await context.bot.send_document(
-                                chat_id=target_chat_id,
-                                document=original_msg.document.file_id,
-                                caption=final_caption,
-                                disable_notification=True
-                            )
-                        elif original_msg.audio:
-                            await context.bot.send_audio(
-                                chat_id=target_chat_id,
-                                audio=original_msg.audio.file_id,
-                                caption=final_caption,
-                                disable_notification=True
-                            )
-                        elif original_msg.animation:
-                            await context.bot.send_animation(
-                                chat_id=target_chat_id,
-                                animation=original_msg.animation.file_id,
-                                caption=final_caption,
-                                disable_notification=True
-                            )
-                        else:
-                            # Fallback to copy
-                            await context.bot.copy_message(
-                                chat_id=target_chat_id,
-                                from_chat_id=source_chat_id,
-                                message_id=message_id,
-                                disable_notification=True
-                            )
-                    else:
-                        # No text/caption to process, copy directly
-                        await context.bot.copy_message(
-                            chat_id=target_chat_id,
-                            from_chat_id=source_chat_id,
-                            message_id=message_id,
-                            disable_notification=True
-                        )
-            else:
-                # No text/caption to process, copy directly
-                await context.bot.copy_message(
-                    chat_id=target_chat_id,
-                    from_chat_id=source_chat_id,
-                    message_id=message_id,
-                    disable_notification=True
-                )
-                
-        except Exception as e:
-            logger.error(f"Error in _send_with_basic_cleaning: {e}")
-            # Fallback to simple copy
-            try:
-                await context.bot.copy_message(
-                    chat_id=target_chat_id,
-                    from_chat_id=source_chat_id,
-                    message_id=message_id,
-                    disable_notification=True
-                )
-            except Exception as copy_error:
-                logger.error(f"Fallback copy also failed: {copy_error}")
-    
+        except Exception as copy_error:
+            logger.error(f"Fallback copy failed for message {message_id}: {copy_error}")
+            raise
+
     async def _send_modified_message(self, context, temp_msg, target_chat_id, replacements, source_chat_id=None):
         """Send modified message with replacements and hidden links removed"""
         try:
@@ -717,22 +565,12 @@ https://t.me/c/3586558422/26787
                         disable_notification=True
                     )
                 else:
-                    # For media without caption, copy directly from original source
-                    if source_chat_id:
-                        await context.bot.copy_message(
-                            chat_id=target_chat_id,
-                            from_chat_id=source_chat_id,
-                            message_id=temp_msg.message_id if hasattr(temp_msg, 'forward_from_message_id') else None,
-                            disable_notification=True
-                        )
-                    else:
-                        # Fallback
-                        await context.bot.copy_message(
-                            chat_id=target_chat_id,
-                            from_chat_id=temp_msg.chat.id,
-                            message_id=temp_msg.message_id,
-                            disable_notification=True
-                        )
+                    await context.bot.copy_message(
+                        chat_id=target_chat_id,
+                        from_chat_id=temp_msg.chat.id,
+                        message_id=temp_msg.message_id,
+                        disable_notification=True
+                    )
                     
         except Exception as e:
             logger.error(f"Error in _send_modified_message: {e}")
@@ -756,7 +594,7 @@ https://t.me/c/3586558422/26787
         processed = successful + failed
         progress_percent = (processed / total_messages * 100) if total_messages > 0 else 0
         
-        elapsed = time.time() - self.active_tasks[task_id]['start_time']
+        elapsed = max(time.time() - self.active_tasks[task_id]['start_time'], 0.001)
         minutes = int(elapsed // 60)
         seconds = int(elapsed % 60)
         
@@ -812,7 +650,7 @@ https://t.me/c/3586558422/26787
     async def _send_final_status(self, context, chat_id, status_msg_id, task_id,
                                total_messages, successful, failed):
         """Send final completion status"""
-        elapsed_time = time.time() - self.active_tasks.get(task_id, {}).get('start_time', time.time())
+        elapsed_time = max(time.time() - self.active_tasks.get(task_id, {}).get('start_time', time.time()), 0.001)
         minutes = int(elapsed_time // 60)
         seconds = int(elapsed_time % 60)
         hours = int(minutes // 60)
@@ -827,7 +665,7 @@ https://t.me/c/3586558422/26787
 <b>📊 Total Messages:</b> {total_messages:,}
 <b>✅ Successful:</b> {successful:,}
 <b>❌ Failed:</b> {failed:,}
-<b>📈 Success Rate:</b> {(successful/total_messages*100):.1f}%
+<b>📈 Success Rate:</b> {(successful/total_messages*100 if total_messages > 0 else 0):.1f}%
 <b>⏱️ Time Taken:</b> {time_str}
 <b>⚡ Average Speed:</b> {(successful/elapsed_time*60):.1f} messages/minute
 
