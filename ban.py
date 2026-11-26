@@ -605,11 +605,16 @@ To get broadcast ID, check the broadcast completion message.
             status_message = await update.message.reply_text("🔄 Starting deletion...")
 
             from schedule_manager import perform_broadcast_delete
+            bot_instance = context.bot_data.get('bot_instance')
+            session_mgr = getattr(bot_instance, 'session_manager', None) if bot_instance else None
+            failed_reasons = []
             ok, msg, successful_deletes, failed_deletes = await perform_broadcast_delete(
                 bot=context.bot,
                 db=self.db,
                 broadcast_id=broadcast_id,
-                status_message=status_message
+                status_message=status_message,
+                failed_details=failed_reasons,
+                session_manager=session_mgr
             )
 
             if not ok:
@@ -625,6 +630,14 @@ To get broadcast ID, check the broadcast completion message.
 • ✅ Successful Deletes: {successful_deletes}
 • ❌ Failed Deletes: {failed_deletes}
 """
+            if failed_reasons:
+                result_message += "\n❌ Failed Reasons (Sample):\n"
+                for idx, reason in enumerate(failed_reasons[:5], 1):
+                    result_message += f"{idx}. {reason}\n"
+                if len(failed_reasons) > 5:
+                    result_message += f"... and {len(failed_reasons) - 5} more\n"
+                if any("can't be deleted" in r.lower() or "not enough rights" in r.lower() for r in failed_reasons):
+                    result_message += "\n💡 Note: Telegram 48 ghante (2 din) se purane messages ya bina 'Delete Messages' permission wale channels me bot ko delete karne se rokta hai."
 
             try:
                 await status_message.edit_text(result_message)

@@ -182,7 +182,7 @@ def extract_message_data(message) -> dict:
     return data
 
 
-async def perform_broadcast_delete(bot: Bot, db, broadcast_id: str, status_message=None):
+async def perform_broadcast_delete(bot: Bot, db, broadcast_id: str, status_message=None, failed_details: list = None, session_manager=None):
     """Delete all messages belonging to a broadcast_id across all registered channels."""
     broadcast_results = db.get_broadcast(broadcast_id)
     if not broadcast_results:
@@ -191,6 +191,7 @@ async def perform_broadcast_delete(bot: Bot, db, broadcast_id: str, status_messa
     successful_deletes = 0
     failed_deletes = 0
     total_target_messages = 0
+    pending_fallback = []  # list of (channel_id, channel_name, mid, err_str)
 
     for channel_id, channel_data in broadcast_results.items():
         if channel_data.get('status') == 'success':
@@ -199,31 +200,78 @@ async def perform_broadcast_delete(bot: Bot, db, broadcast_id: str, status_messa
 
     for channel_id, channel_data in broadcast_results.items():
         if channel_data.get('status') == 'success':
+            channel_name = channel_data.get('name', str(channel_id))
             msg_ids = channel_data.get('message_ids') or ([channel_data.get('message_id')] if channel_data.get('message_id') else [])
             for mid in msg_ids:
                 try:
                     await bot.delete_message(chat_id=int(channel_id), message_id=mid)
                     successful_deletes += 1
                 except Exception as e:
-                    failed_deletes += 1
-                    logger.warning(f"Delete error in {channel_id} (msg {mid}): {e}")
+                    err_str = str(e)
+                    logger.warning(f"Delete error in {channel_id} (msg {mid}): {err_str}")
+                    pending_fallback.append((channel_id, channel_name, mid, err_str))
 
-                if status_message and (successful_deletes + failed_deletes) % 5 == 0:
+                if status_message and (successful_deletes + len(pending_fallback)) % 5 == 0:
                     try:
                         await status_message.edit_text(
                             f"🔄 Deleting...\n"
                             f"✅ Successful: {successful_deletes}\n"
-                            f"❌ Failed: {failed_deletes}\n"
-                            f"📊 Progress: {successful_deletes + failed_deletes}/{total_target_messages}"
+                            f"❌ Failed: {len(pending_fallback)}\n"
+                            f"📊 Progress: {successful_deletes + len(pending_fallback)}/{total_target_messages}"
                         )
                     except Exception:
                         pass
 
                 await asyncio.sleep(0.15)
 
-    db.delete_broadcast(broadcast_id)
-    return True, "Deletion completed.", successful_deletes, failed_deletes
+    # Optional Pyrogram user-session fallback for 48h+ or bot-permission failures
+    still_failed = []
+    if pending_fallback and session_manager and session_manager.get_session_string():
+        recoverable = [
+            item for item in pending_fallback
+            if any(k in item[3].lower() for k in ("can't be deleted", "not enough rights", "chat_admin_required"))
+        ]
+        non_recoverable = [item for item in pending_fallback if item not in recoverable]
+        still_failed.extend(non_recoverable)
 
+        if recoverable:
+            client = await session_manager.get_client()
+            if client:
+                try:
+                    # Group message IDs by channel_id
+                    by_channel = {}
+                    for cid, cname, mid, err in recoverable:
+                        by_channel.setdefault(cid, (cname, [], err))
+                        by_channel[cid][1].append(mid)
+
+                    for cid, (cname, mids, orig_err) in by_channel.items():
+                        try:
+                            await client.delete_messages(chat_id=int(cid), message_ids=mids)
+                            successful_deletes += len(mids)
+                        except Exception as pyro_err:
+                            for mid in mids:
+                                still_failed.append((cid, cname, mid, f"{orig_err} | Session: {pyro_err}"))
+                finally:
+                    try:
+                        await client.stop()
+                    except Exception:
+                        pass
+            else:
+                still_failed.extend(recoverable)
+    else:
+        still_failed = pending_fallback
+
+    failed_deletes = len(still_failed)
+    if failed_details is not None:
+        for cid, cname, mid, err in still_failed:
+            failed_details.append(f"{cname} - {err[:60]}")
+
+    # Delete DB record if any succeeded or all failures are "not found" (already deleted)
+    all_not_found = bool(still_failed) and all("not found" in item[3].lower() for item in still_failed)
+    if successful_deletes > 0 or all_not_found or not still_failed:
+        db.delete_broadcast(broadcast_id)
+
+    return True, "Deletion completed.", successful_deletes, failed_deletes
 
 class ScheduleManager:
     """Manages scheduled broadcasts, auto-delete timers, and background workers."""
