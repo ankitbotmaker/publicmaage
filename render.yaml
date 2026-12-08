@@ -1,0 +1,16 @@
+services:
+  - type: web
+    name: public_manage_bot
+    env: docker
+    plan: free
+    dockerfilePath: ./Dockerfile
+    healthCheckPath: /health
+    envVars:
+      - key: BOT_TOKEN
+        value: YOUR_BOT_TOKEN_HERE
+      - key: DATABASE_URL
+        value: YOUR_POSTGRES_CONNECTION_STRING
+      - key: ADMIN_IDS
+        value: "8121559051"
+      - key: LOG_CHANNEL_ID
+        value: "-1003871271302"
