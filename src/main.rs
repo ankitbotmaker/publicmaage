@@ -517,7 +517,12 @@ async fn main() {
     for attempt in 1..=max_retries {
         info!("🚀 Starting bot (attempt {attempt}/{max_retries})...");
 
-        let db = match Database::connect(&config.database_url).await {
+        let db = match Database::connect(
+            &config.database_url,
+            config.database_url_unpooled.as_deref(),
+        )
+        .await
+        {
             Ok(db) => db,
             Err(e) => {
                 error!("❌ Startup DB error (attempt {attempt}): {e}");

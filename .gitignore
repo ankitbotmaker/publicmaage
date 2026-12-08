@@ -3,3 +3,6 @@ Cargo.lock
 bot.log
 .env
 *.pdb
+.neon
+node_modules/
+.env.local

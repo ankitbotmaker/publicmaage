@@ -1,0 +1,11 @@
+{
+  "scripts": {
+    "build": "cargo build",
+    "start": "cargo run",
+    "test": "cargo test"
+  },
+  "dependencies": {
+    "@neon/config": "^1.14.18",
+    "@neon/env": "^2.1.21"
+  }
+}

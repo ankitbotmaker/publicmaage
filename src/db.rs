@@ -1,10 +1,12 @@
 use std::collections::{HashMap, HashSet};
+use std::str::FromStr;
+use std::time::Duration;
 
 use anyhow::Context;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sqlx::{
-    postgres::{PgPoolOptions, PgRow},
+    postgres::{PgConnectOptions, PgPoolOptions, PgRow},
     FromRow, PgPool, Row,
 };
 use tracing::{error, info};
@@ -87,13 +89,22 @@ pub struct Database {
 }
 
 impl Database {
-    /// Connect to PostgreSQL and automatically create tables & indexes if missing.
-    pub async fn connect(database_url: &str) -> anyhow::Result<Self> {
-        let pool = PgPoolOptions::new()
-            .max_connections(10)
-            .connect(database_url)
+    /// Connect to Lakebase/PostgreSQL on Neon:
+    /// - Runs schema DDL via direct `database_url_unpooled` when provided (fallback: `database_url`).
+    /// - Creates runtime `PgPool` on pooled `database_url` tuned for Neon scale-to-zero & PgBouncer.
+    pub async fn connect(
+        database_url: &str,
+        database_url_unpooled: Option<&str>,
+    ) -> anyhow::Result<Self> {
+        let migration_url = database_url_unpooled.unwrap_or(database_url);
+        let migration_opts = PgConnectOptions::from_str(migration_url)
+            .context("Failed to parse PostgreSQL migration URI")?;
+        let migration_pool = PgPoolOptions::new()
+            .max_connections(2)
+            .acquire_timeout(Duration::from_secs(15))
+            .connect_with(migration_opts)
             .await
-            .context("Failed to connect to PostgreSQL database")?;
+            .context("Failed to connect to PostgreSQL for schema setup")?;
 
         let schema_statements = [
             r#"
@@ -134,10 +145,22 @@ impl Database {
 
         for stmt in schema_statements {
             sqlx::query(stmt)
-                .execute(&pool)
+                .execute(&migration_pool)
                 .await
                 .with_context(|| format!("Failed executing schema statement: {stmt}"))?;
         }
+        migration_pool.close().await;
+
+        let runtime_opts = PgConnectOptions::from_str(database_url)
+            .context("Failed to parse PostgreSQL runtime URI")?;
+        let pool = PgPoolOptions::new()
+            .max_connections(10)
+            .acquire_timeout(Duration::from_secs(15))
+            .idle_timeout(Some(Duration::from_secs(240)))
+            .test_before_acquire(true)
+            .connect_with(runtime_opts)
+            .await
+            .context("Failed to connect to PostgreSQL runtime pool")?;
 
         info!("✅ PostgreSQL initialized successfully (multi-user mode)");
 
@@ -561,5 +584,82 @@ impl Database {
                 Vec::new()
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Config;
+
+    #[tokio::test]
+    #[ignore = "Requires live Neon DATABASE_URL in .env.local"]
+    async fn test_neon_postgres_end_to_end() {
+        let cfg = Config::from_env();
+        let db = Database::connect(&cfg.database_url, cfg.database_url_unpooled.as_deref())
+            .await
+            .expect("Failed to connect to Neon Postgres");
+
+        let test_owner = 999_888_777_i64;
+        let test_cid = -100_999_888_777_i64;
+        let test_cid_str = test_cid.to_string();
+        let test_bid = "broadcast_e2e_test_1";
+
+        // 1. Register & read channel
+        let (is_new, _) = db
+            .register_channel(test_owner, test_cid, Some("Neon E2E Channel"), Some("neon_e2e"))
+            .await;
+        assert!(is_new);
+        db.update_channel_member_count(test_owner, &test_cid_str, 42).await;
+
+        let list = db.get_registered_channels(test_owner).await;
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].channel_id, test_cid_str);
+        assert_eq!(list[0].current_members, 42);
+
+        // 2. Save broadcast with past delete_at, query due, lookup by message, clear, delete
+        let mut results = HashMap::new();
+        results.insert(
+            test_cid_str.clone(),
+            BroadcastChannelResult {
+                name: "Neon E2E Channel".to_string(),
+                status: "success".to_string(),
+                message_id: Some(555),
+                message_ids: None,
+                reason: None,
+            },
+        );
+        let past = Utc::now() - chrono::Duration::seconds(5);
+        db.save_broadcast(
+            Some(test_owner),
+            test_bid,
+            &results,
+            Some(101),
+            Some(102),
+            Some(test_owner),
+            Some(past),
+        )
+        .await;
+
+        let fetched = db.get_broadcast(test_bid, Some(test_owner)).await.unwrap();
+        assert_eq!(fetched.get(&test_cid_str).unwrap().message_id, Some(555));
+
+        let by_msg = db
+            .get_broadcast_id_by_message(101, test_owner, Some(test_owner))
+            .await;
+        assert_eq!(by_msg.as_deref(), Some(test_bid));
+
+        let due = db.get_due_auto_delete_broadcasts().await;
+        assert!(due.iter().any(|d| d.broadcast_id == test_bid));
+
+        db.clear_broadcast_delete_at(test_bid, Some(test_owner)).await;
+        let due_after = db.get_due_auto_delete_broadcasts().await;
+        assert!(!due_after.iter().any(|d| d.broadcast_id == test_bid));
+
+        // 3. Clean up test rows
+        db.delete_broadcast(test_bid, Some(test_owner)).await;
+        assert!(db.get_broadcast(test_bid, Some(test_owner)).await.is_none());
+        assert!(db.remove_channel(test_owner, &test_cid_str).await);
+        assert!(db.get_registered_channels(test_owner).await.is_empty());
     }
 }
